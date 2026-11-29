@@ -45,3 +45,5 @@ M1 backend 暫以 tests/market-architecture.test.js 檢查明確模組 inventory
 M1 #64 第二批候選：`server/market/klines.js` 歷史契約及注入 port 用例、`exchange-rules.js` 規則契約及注入 port 用例、`binance-stream.js` 有限公開 stream adapter；均無交易權限。REST adapter 共用固定公開 GET、限流與時鐘拒絕，手動 CLI 為唯一組裝入口，前端與交付白名單不變。獨立 inventory 限定 `server/market`，新增 backend boundary 必須獨立 inventory/反例測試。
 
 M1 #65 後端獨立 server/intelligence/：有限 XML parser、純證據契約、注入 port 的應用層、固定公開 feed adapter、手動 scripts/intelligence-smoke.js；market 與 intelligence 無交叉 import。單次 point-in-time replay / metadata research request 不等於持久儲存或策略；任何 source text 不進 trigger，與前端/執行/AI 完全隔離。專屬 tests/intelligence-architecture.test.js inventory；backend 不列入 WEB_ASSETS。詳見 INTELLIGENCE.md 與 ADR 0006（待 PR 審查）。
+
+M1 #65 第二批候選只擴充 `contract.js` 固定來源與 source-specific RSS 規則（SEC 監管新聞稿），沿用 schemaVersion=1、純函式重播、既有 adapter 與手動 CLI，不新增依賴、模組或 I/O；ID 使用穩定官方新聞稿年-編號，URL 更正納入版本比對。未改動前端或執行權威，BEA／Binance 另列真實來源缺口。
