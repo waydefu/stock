@@ -1,7 +1,8 @@
 // Historical Spot K-line evidence; never a fresh executable quote.
 // Binance Spot /api/v3/klines: UTC timestamps in ms, 12 fields, unique open time.
 // https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints
-import {SOURCE,validSymbol,validTimestamp,checkClock,failure} from "./contract.js";
+import {SOURCE,validSymbol,validTimestamp,failure} from "./contract.js";
+import {createRestClock,checkRestClock} from "./rest-clock.js";
 
 // Only fixed-length UTC intervals with unambiguous epoch-aligned boundaries.
 // Weeks/months and multi-day calendar alignment need a separate policy.
@@ -11,6 +12,7 @@ const INTERVAL_MS=Object.freeze({
   "12h":43200000,"1d":86400000
 });
 export const MAX_KLINES=100;
+export function klineIntervalMs(interval){return typeof interval==="string"&&Object.hasOwn(INTERVAL_MS,interval)?INTERVAL_MS[interval]:null}
 const validEpochMs=v=>validTimestamp(v)&&v<=9999999999999;
 const decimal=v=>typeof v==="string"&&v.length<=64&&/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(v);
 const positive=v=>decimal(v)&&/[1-9]/.test(v);
@@ -29,8 +31,8 @@ export function validateKlineRequest(input){
   if(!input||typeof input!=="object"||Array.isArray(input))return failure("INVALID_KLINE_RANGE");
   const {symbol,interval,startTime,endTime}=input;
   if(!validSymbol(symbol))return failure("UNSUPPORTED_SYMBOL");
-  if(typeof interval!=="string"||!Object.hasOwn(INTERVAL_MS,interval))return failure("UNSUPPORTED_INTERVAL");
-  const duration=INTERVAL_MS[interval];
+  const duration=klineIntervalMs(interval);
+  if(duration===null)return failure("UNSUPPORTED_INTERVAL");
   if(!validEpochMs(startTime)||!validEpochMs(endTime)||endTime<=startTime||startTime%duration!==0||endTime%duration!==0)return failure("INVALID_KLINE_RANGE");
   const limit=(endTime-startTime)/duration;
   if(limit>MAX_KLINES)return failure("KLINE_RANGE_TOO_LARGE");
@@ -73,17 +75,14 @@ export function normalizeKlines(input,rows,fetchedAt,toleranceMs=0){
 
 // The use case receives an explicit public port and clock. A range must already be closed before
 // a request starts; receipt after closure alone cannot prove an earlier response was finalized.
-export async function readHistoricalKlines({market,now,symbol,interval,startTime,endTime}={}){
+export async function readHistoricalKlines({market,now,monotonicNow,symbol,interval,startTime,endTime}={}){
   const checked=validateKlineRequest({symbol,interval,startTime,endTime});
   if(!checked.ok)return checked;
-  if(typeof market?.serverTime!=="function"||typeof market?.historicalKlines!=="function"||typeof now!=="function")return failure("INVALID_PORT");
-  let lastObserved=-1;
+  const guard=createRestClock({now,monotonicNow});
+  if(!guard||typeof market?.serverTime!=="function"||typeof market?.historicalKlines!=="function")return failure("INVALID_PORT");
   const sampleClock=()=>{
-    try{
-      const value=now();
-      if(!validEpochMs(value)||value<lastObserved)return null;
-      lastObserved=value;return value;
-    }catch{return null}
+    const sample=guard.sample();
+    return sample&&validEpochMs(sample.lower)&&validEpochMs(sample.upper)?sample:null;
   };
   const call=async method=>{
     const requestedAt=sampleClock();
@@ -98,22 +97,26 @@ export async function readHistoricalKlines({market,now,symbol,interval,startTime
         (response.retryAfterMs!=null&&!validTimestamp(response.retryAfterMs)))return failure("INVALID_RESPONSE");
       return failure(response.code,response.retryAfterMs);
     }
-    if(!validEpochMs(response.fetchedAt)||response.fetchedAt<requestedAt||response.fetchedAt>receivedAt)return failure("INVALID_CLOCK");
+    if(!validEpochMs(response.fetchedAt)||response.fetchedAt<requestedAt.wall||response.fetchedAt>receivedAt.wall)return failure("INVALID_CLOCK");
     return {ok:true,response,requestedAt,receivedAt};
   };
   const clock=await call(()=>market.serverTime());
   if(!clock.ok)return clock;
-  const tolerance=checkClock(clock.response.data?.serverTime,clock.requestedAt,clock.receivedAt);
+  const serverTime=clock.response.data?.serverTime;
+  const tolerance=checkRestClock(serverTime,clock.requestedAt,clock.receivedAt);
   if(!tolerance.ok)return tolerance;
   const requestedAt=sampleClock();
   if(requestedAt===null)return failure("INVALID_CLOCK");
   // The venue must have reported closure before the historical request. Do not infer
   // additional venue time from a potentially forward-jumping local wall clock.
-  if(endTime>clock.response.data.serverTime||endTime>requestedAt-tolerance.uncertaintyMs)return failure("UNCLOSED_KLINE");
-  const history=await call(()=>market.historicalKlines(checked.query));
+  if(endTime>serverTime||endTime>requestedAt.lower-tolerance.uncertaintyMs)return failure("UNCLOSED_KLINE");
+  const history=await call(()=>market.historicalKlines(Object.freeze(checked.query)));
   if(!history.ok)return history;
   // Ensure a malformed port/clock cannot turn a recent potentially open candle into evidence.
-  if(endTime>history.requestedAt-tolerance.uncertaintyMs)return failure("UNCLOSED_KLINE");
+  if(endTime>history.requestedAt.lower-tolerance.uncertaintyMs)return failure("UNCLOSED_KLINE");
   const normalized=normalizeKlines(checked.query,history.response.data,history.response.fetchedAt,tolerance.uncertaintyMs);
-  return normalized.ok?{...normalized,clockUncertaintyMs:tolerance.uncertaintyMs}:normalized;
+  return normalized.ok?{...normalized,clockUncertaintyMs:tolerance.uncertaintyMs,clockEvidence:{
+    serverTime,startedAt:clock.requestedAt.lower,finishedAt:clock.receivedAt.upper,
+    uncertaintyMs:tolerance.uncertaintyMs
+  }}:normalized;
 }

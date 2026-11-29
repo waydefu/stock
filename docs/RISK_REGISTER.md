@@ -3,7 +3,7 @@
 | ID | 風險 | 狀態 | 晉升前必備證據 |
 |---|---|---|---|
 | C-01 | AI 幻覺/外部指令注入 | OPEN | schema、來源與隔離負面測試；#65 有限 XML/namespace/來源驗證、heuristic 文字拒絕、純 metadata trigger；AI 端隔離與完整注入稽核仍待驗 |
-| C-02 | 過期或亂序行情 | OPEN | REST freshness/clock/sequence、批次最後評估、每筆時間區間、時鐘回退與到期邊界；候選有限 WS gap/reconnect 與歷史 K 線完整閉合反例；實際公開時間端點 RTT 超過 2s，完整 smoke 待驗 |
+| C-02 | 過期或亂序行情 | OPEN | REST freshness/clock/sequence、批次最後評估、每筆時間區間、時鐘回退與到期邊界；有限 WS gap/reconnect 與歷史 K 線完整閉合反例；第三批候選 REST 雙時鐘、有限跨頁 coverage 與 non-cooperative deadline；實際完整 smoke 仍須合格校時 |
 | C-03 | 重複訂單/未知成交 | OPEN | durable idempotency、查詢對帳 |
 | C-04 | 資金與成本/最小名義額 | OPEN | 候選 exchangeInfo 靜態版本化規則、精確 decimal 步進／名義額；不授予執行資格；動態/帳戶規則、真端點與實際撮合待驗 |
 | C-05 | 強平/跳空/止損失敗 | OPEN | 風險引擎與實際規則、壓力測試 |

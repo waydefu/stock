@@ -25,3 +25,12 @@
 進一步實測：固定 BTCUSDT `exchangeInfo` HTTP 200（6398 ms），11 個 filters；這僅用於核對 schema（含 NOTIONAL、MARKET_LOT_SIZE 等），不是已校時的規則證據。固定 BTCUSDT public WSS 原生握手成功（7236 ms），網址一致、隨即關閉，未讀取或發布成交證據。第二批三個 CLI 模式 history/rules/stream 各一次皆以 `CLOCK_UNCERTAIN` 及 exit 1 結束；沒有下載/接受後續數據或啟用任何執行路徑。
 
 規則觀察 TTL 60 秒、`eventAt=null`（未證明生效時間），本地 canonical content version 不是官方版本；`validateLimitOrder` 只檢查靜態 LIMIT 約束，`executionAllowed=false` 永遠成立，包括通過結果。已知未評估 filters 明列，未知 schema 拒絕。規則讀取需單調時間輸入；wall/monotonic 差超過 100 ms、單調 RTT 超過 2 秒或倒退即拒絕。WS 以單調時間監測漂移（100 ms 界線）、每次重連重校時、最多 3 次、有限樣本/連線時長/訊息量，未知 HTTP 升級失敗不重試；缺口終止，不重新播種或猜測補回。Node WebSocket 訊息上限位於應用層，並非 transport frame 限制；尚無分散限流、常駐監控、完整斷線回補或跨請求歷史分頁。
+
+## M1 第三批候選：全 REST 雙時鐘、有限歷史資料範圍與 transport deadline
+
+- REST 最新成交與歷史讀取引入同一注入式 wall/monotonic clock guard，校時與到期採保守界限，wall/monotonic 漂移超過 100 ms、回退、無效 clock 或 RTT 超過既有 2 秒安全界線即拒絕。單調時間不是 UTC 或交易所權威；無可靠時鐘不得產生 FRESH 證據。先前僅 wall clock 的限制為歷史紀錄。
+- `readHistoricalRange` 逐頁取得有限半開 UTC 範圍，最多 1000 根、每頁最多 100 根、至多 10 頁；使用現有單頁契約與校時，整份範圍先確認閉合，跨頁延續 clock guard，缺頁、重複、異常序列、來源或時間不符均整批拒絕，不插補、不返還部分證據。成功保留逐頁校時與完整性 coverage，不冒充常駐行情、即時交易或回測結果。手動 `npm run market:smoke -- history-range` 使用 BTCUSDT 120 根 1m closed bars（至少一分鐘收盤安全距離）。
+- 公開 REST transport/response body 若不合作或 deadline 超限，應在有界時間內返回明確錯誤，並停止該不可信 adapter 實例再發請求。跨請求雙時鐘漂移與回退亦拒絕；429 cooldown 至少通過單調與 wall 時間的共同截止，不因 wall 向前跳提前放行。保留 429/418、固定唯讀 endpoint、無私有 API、無 cache 與密鑰限制。退回逾時結果後，不能證明遠端/第三方已停止執行或釋放資源；硬 deadline 同時檢查 host 單調時間，避免已完成的微任務流阻塞 timer；同 process 同步 JS 無法強制中斷。
+- 真實端點 clock gate、資料延遲及覆蓋度驗收保持獨立，測試 fixture 不能替代；仍無常駐服務、分散限流、持久 evidence、循環執行或交易權限。
+
+2026-11-30（台北）實際 `npm run market:smoke -- history-range` exit 1：`CLOCK_UNCERTAIN`，未取得或接受 120 根 K 線；保持 2 秒門檻與 #64 open，不晉升 M2。142/142 本地測試全數通過（含硬 deadline 微任務、跨頁範圍與時鐘反例）；CI 仍以提交 SHA 為準。
