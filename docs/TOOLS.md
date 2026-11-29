@@ -7,8 +7,8 @@
 | fixture.paper | 固定情境自動紙上示範 | 離線、無秘密 | 已建立 |
 | market.public | Binance 公開行情 | 唯讀 | 候選 REST snapshot/歷史/規則及有限 WS CLI，未接 UI；時鐘閘門拒絕，真實行情驗收待完成 |
 | intelligence.public | Fed/BLS 官方宏觀發布快照 | 固定 HTTPS 唯讀 | 首批 CLI 實讀煙霧已成功；新聞/交易所公告、持久化、AI 接線待完成 |
-| quant.replay | 回測、成本、樣本外 | 研究隔離 | 規劃 |
-| ai.propose | 提出意圖或 HOLD | 無執行權限 | 規劃 |
+| quant.replay | 回測、成本、樣本外 | 研究隔離 | 隔離 fixture 候選，非真前向 |
+| ai.propose | 提出意圖或 HOLD | 無執行權限 | 隔離 fixture 模型 port 候選，無真模型 |
 | risk.evaluate | 獨立風控 | 純函式 | fixture 已建立 |
 | paper.execute | 模擬訂單、對帳 | 隔離虛擬帳本 | 尚未完成 durable |
 | audit.read | 查詢決策與帳本 | 唯讀 | 規劃 |
