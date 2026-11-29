@@ -41,3 +41,5 @@ Module contract 以顯式 inventory/allowed import graph + CI 驗證；現行檢
 M1 首批 server/market/ 採獨立 backend boundary，contract 純規則；application 注入 market/clock port；binance-rest 外部 adapter；scripts/market-smoke.js 組裝。僅手動唯讀，不進 dist，不與 UI fixture 或風控執行接線。詳見 MARKET_DATA.md。
 
 M1 backend 暫以 tests/market-architecture.test.js 檢查明確模組 inventory、純契約與 adapter 依賴、UI 打包隔離；CodeQL server/ 納入掃描。後續新業務模組以 ADR 擴充統一架構矩陣。
+
+M1 #65 後端獨立 server/intelligence/：有限 XML parser、純證據契約、注入 port 的應用層、固定公開 feed adapter、手動 scripts/intelligence-smoke.js；market 與 intelligence 無交叉 import。單次 point-in-time replay / metadata research request 不等於持久儲存或策略；任何 source text 不進 trigger，與前端/執行/AI 完全隔離。專屬 tests/intelligence-architecture.test.js inventory；backend 不列入 WEB_ASSETS。詳見 INTELLIGENCE.md 與 ADR 0006（待 PR 審查）。
