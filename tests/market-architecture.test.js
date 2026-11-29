@@ -21,7 +21,8 @@ test("market boundary inventory, imports, and frontend isolation",()=>{
   assert.deepEqual(files,Object.keys(graph).sort());
   for(const p of files)check(p,readFileSync(p,"utf8"));
   assert.ok(WEB_ASSETS.every(p=>!p.startsWith("server/")));
-  assert.ok(readdirSync("server",{withFileTypes:true}).every(e=>e.isDirectory()&&["market","intelligence"].includes(e.name)),"Unregistered backend boundary");
+  assert.ok(readdirSync("server",{withFileTypes:true}).every(e=>e.isDirectory()&&["market","intelligence","research"].includes(e.name)),"Unregistered backend boundary");
+  if(existsSync("server/research"))assert.ok(existsSync("tests/research-architecture.test.js"),"Missing research inventory test");
   if(existsSync("server/intelligence"))assert.ok(existsSync("tests/intelligence-architecture.test.js"),"Missing intelligence inventory test");
 });
 test("market contract rejects host I/O and adapter dependency",()=>{
