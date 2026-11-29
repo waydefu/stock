@@ -14,8 +14,10 @@
 - 修正（Refs #85）：成交時間的未來判斷改用已量測的時鐘不確定度（與 checkClock 一致），避免本機時鐘略慢時全部誤判 FUTURE_TRADE；過期判斷不變。
 - M1 #65 首批：官方 Fed monetary RSS、BLS CPI/Employment Atom 固定 HTTPS 唯讀快照；發布與取得時間分離、版本/去重/更正與 point-in-time 重播、過期拒絕、自動研究請求純 metadata、首讀 baseline、XML/注入/限流/逾時反例。2026-11-29 一次性 Node CLI 實際成功讀入三來源 39 條（15/12/12），全數 STALE，0 觸發；尚無 AI、持久事件儲存/配送、常駐服務、新聞/交易所公告、預期與預期差。詳見 INTELLIGENCE.md；原 #92 head aa0f432 的五項 CI 已通過，與 #91 合併後同步候選須以新 SHA 再驗證。
 
-- 2026-11-30：#91 的 fdaa456 同提交 Quality、Browser E2E、Dependency Review、CodeQL、Native packages 已全數通過，維護者授權後已 squash merge 為 `4007e16`；#64 真實數據驗收仍 HOLD。#92 同步主線以保留兩邊契約與風險文件。
+- 2026-11-30：#91 的 fdaa456 同提交 Quality、Browser E2E、Dependency Review、CodeQL、Native packages 已全數通過，維護者授權後已 squash merge 為 `4007e16`；#64 真實數據驗收仍 HOLD。#92 同步主線以保留兩邊契約與風險文件；同步 head `fd37cdf` 五項 CI 全過，已 squash merge 到 `e135700`；#65 未結案。
 - M1 #64 第二批候選（2026-11-29）：公開 REST 歷史已閉合 K 線、官方 exchangeInfo 版本化交易規則、有限唯讀 WS aggTrade 樣本；具明確資料品質、拒絕、固定來源、反例測試與手動 smoke 入口。尚未接 UI、執行或持久化；獨立實際 `/api/v3/time` 三次 HTTP 200、RTT 6.7–8.0 秒，時鐘閘門拒絕 `CLOCK_UNCERTAIN`，history/rules/stream smoke 均同理由 exit 1；公開 WSS 握手及 exchangeInfo 原始 schema 可達性已有獨立檢查，但不是可用行情證據。真實端點完整驗收尚未通過，維持 #64 open。其餘里程碑不晉升。
+
+- M1 #64 第三批候選（2026-11-30）：REST snapshot/history 注入單調時鐘並以保守上下界校時；新增有限跨頁歷史範圍與 coverage，REST 非合作傳輸/讀取硬 deadline 及 fail-closed。獨立反例審查與 142/142 本地測試通過；實際 history-range smoke exit 1（CLOCK_UNCERTAIN），無可接受的 120 根歷史資料；候選 CI 與真實端點完整驗收仍待完成。#64 保持 open，不擴展執行權或常駐。
 
 ## Scope
 前端離線單次固定情境示範；僅現貨多頭意圖風控模型。後端提供手動公開 REST/有限 WS CLI（公用時間端點可連線但 clock gate 未過）、官方宏觀事件 feed CLI（一次性實讀 smoke 已成功）。無持續服務、實際撮合、持久帳本、私有交易 API、合約或槓桿、實盤。

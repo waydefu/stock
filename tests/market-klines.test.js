@@ -78,13 +78,13 @@ test("read use case validates server clock and closure before requesting histori
     serverTime:async()=>({ok:true,data:{serverTime:resultAt},fetchedAt:resultAt}),
     historicalKlines:async q=>{requests++;assert.deepEqual(q,{...query,limit:2});return {ok:true,data:bars(),fetchedAt:resultAt}}
   };
-  assert.equal((await readHistoricalKlines({market,now:()=>resultAt,...query})).ok,true);
+  assert.equal((await readHistoricalKlines({market,now:()=>resultAt,monotonicNow:()=>0,...query})).ok,true);
   assert.equal(requests,1);
   market.serverTime=async()=>({ok:true,data:{serverTime:end-1},fetchedAt:end-1});
-  assert.equal((await readHistoricalKlines({market,now:()=>end-1,...query})).code,"UNCLOSED_KLINE");
+  assert.equal((await readHistoricalKlines({market,now:()=>end-1,monotonicNow:()=>0,...query})).code,"UNCLOSED_KLINE");
   assert.equal(requests,1);
   market.serverTime=async()=>({ok:true,data:{serverTime:resultAt+2001},fetchedAt:resultAt});
-  assert.equal((await readHistoricalKlines({market,now:()=>resultAt,...query})).code,"CLOCK_UNCERTAIN");
+  assert.equal((await readHistoricalKlines({market,now:()=>resultAt,monotonicNow:()=>0,...query})).code,"CLOCK_UNCERTAIN");
   assert.equal(requests,1);
 });
 
@@ -94,7 +94,7 @@ test("read use case refuses impossible port timestamps, backwards clock and fail
     serverTime:async()=>({ok:true,data:{serverTime:resultAt},fetchedAt:resultAt}),
     historicalKlines:async()=>({ok:true,data:bars(),fetchedAt:resultAt+1})
   };
-  const read=()=>readHistoricalKlines({market,now:()=>now,...query});
+  const read=()=>readHistoricalKlines({market,now:()=>now,monotonicNow:()=>0,...query});
   assert.equal((await read()).code,"INVALID_CLOCK");
   market.historicalKlines=async()=>({ok:false,code:"RATE_LIMITED",retryAfterMs:10000});
   assert.deepEqual(await read(),{ok:false,code:"RATE_LIMITED",retryAfterMs:10000});
@@ -117,18 +117,18 @@ test("wall time jumping forward after server sampling cannot certify an open his
     serverTime:async()=>({ok:true,data:{serverTime:end-1},fetchedAt:end-1}),
     historicalKlines:async()=>{requests++;return {ok:true,data:bars(),fetchedAt:end+60000}}
   };
-  assert.equal((await readHistoricalKlines({market,now:()=>sampled.shift(),...query})).code,"UNCLOSED_KLINE");
+  assert.equal((await readHistoricalKlines({market,now:()=>sampled.shift(),monotonicNow:()=>0,...query})).code,"INVALID_CLOCK");
   assert.equal(requests,0);
 });
 
 test("historical use case integrates with the bounded public REST adapter and refuses partial results",async()=>{
   const calls=[];
   let data=bars();
-  const market=createBinanceRest({now:()=>resultAt,transport:async(url,opts)=>{
+  const market=createBinanceRest({now:()=>resultAt,monotonicNow:()=>0,transport:async(url,opts)=>{
     calls.push([url,opts]);
     return new Response(JSON.stringify(url.pathname==="/api/v3/time"?{serverTime:resultAt}:data));
   }});
-  const read=()=>readHistoricalKlines({market,now:()=>resultAt,...query});
+  const read=()=>readHistoricalKlines({market,now:()=>resultAt,monotonicNow:()=>0,...query});
   assert.equal((await read()).ok,true);
   assert.equal(calls[1][0].searchParams.get("endTime"),String(end-1));
   assert.equal(calls[1][0].searchParams.get("limit"),"2");
@@ -146,4 +146,60 @@ test("K-line decimal evidence rejects trailing line terminators",()=>{
   for(const ending of ["\n","\r","\u2028","\u2029"]){
     assert.equal(normalizeKlines(query,[bar(start,{1:"63200.00000000"+ending}),bar(start+intervalMs)],resultAt).code,"INVALID_KLINE");
   }
+});
+
+test("historical read requires a monotonic clock and rejects hidden calibration RTT",async()=>{
+  let wall=resultAt,steady=0,clockCalls=0,historyCalls=0;
+  const market={serverTime:async()=>{clockCalls++;wall+=1950;steady+=2001;return {ok:true,data:{serverTime:resultAt+1000},fetchedAt:wall}},historicalKlines:async()=>{historyCalls++}};
+  assert.equal((await readHistoricalKlines({market,now:()=>wall,...query})).code,"INVALID_PORT");
+  assert.equal(clockCalls,0);
+  assert.equal((await readHistoricalKlines({market,now:()=>wall,monotonicNow:()=>steady,...query})).code,"CLOCK_UNCERTAIN");
+  assert.equal(clockCalls,1);assert.equal(historyCalls,0);
+});
+
+test("historical closure uses lower time and never the faster wall clock",async()=>{
+  const walls=[end-100,end,end+100],steady=[0,100,100];let calls=0;
+  const market={serverTime:async()=>({ok:true,data:{serverTime:end},fetchedAt:end}),historicalKlines:async()=>{calls++;return {ok:true,data:bars(),fetchedAt:end+100}}};
+  assert.equal((await readHistoricalKlines({market,now:()=>walls.shift(),monotonicNow:()=>steady.shift(),...query})).code,"UNCLOSED_KLINE");
+  assert.equal(calls,0);
+});
+
+test("historical read rejects wall or monotonic discontinuities even after closure",async()=>{
+  for(const [wallChange,steadyChange] of [[101,0],[-1,1],[1,-1]]){
+    let wall=resultAt,steady=10;
+    const market={serverTime:async()=>({ok:true,data:{serverTime:resultAt},fetchedAt:wall}),historicalKlines:async()=>{
+      wall+=wallChange;steady+=steadyChange;return {ok:true,data:bars(),fetchedAt:wall}
+    }};
+    assert.deepEqual(await readHistoricalKlines({market,now:()=>wall,monotonicNow:()=>steady,...query}),{ok:false,code:"INVALID_CLOCK",retryAfterMs:null});
+  }
+});
+
+test("historical read discloses conservative calibration bounds for page lineage",async()=>{
+  let wall=resultAt,steady=0;
+  const market={serverTime:async()=>{steady=95;return {ok:true,data:{serverTime:resultAt+10},fetchedAt:wall}},historicalKlines:async()=>({ok:true,data:bars(),fetchedAt:wall})};
+  const result=await readHistoricalKlines({market,now:()=>wall,monotonicNow:()=>steady,...query});
+  assert.equal(result.ok,true);
+  assert.deepEqual(result.clockEvidence,{serverTime:resultAt+10,startedAt:resultAt,finishedAt:resultAt+95,uncertaintyMs:85});
+});
+
+test("historical read retains sampled calibration lineage against mutable port responses",async()=>{
+  const clockData={serverTime:resultAt};
+  const market={
+    serverTime:async()=>({ok:true,data:clockData,fetchedAt:resultAt}),
+    historicalKlines:async q=>{
+      // Lineage records the sampled server time, not an object shared across an await.
+      clockData.serverTime=end-1;
+      return {ok:true,data:bars(),fetchedAt:resultAt};
+    }
+  };
+  const result=await readHistoricalKlines({market,now:()=>resultAt,monotonicNow:()=>0,...query});
+  assert.equal(result.ok,true);
+  assert.deepEqual(result.query,{...query,limit:2});
+  assert.equal(result.clockEvidence.serverTime,resultAt);
+});
+
+test("historical request identity cannot be mutated across the port",async()=>{
+  const market={serverTime:async()=>({ok:true,data:{serverTime:resultAt},fetchedAt:resultAt}),
+    historicalKlines:async q=>{q.symbol="ETHUSDT";return {ok:true,data:bars(),fetchedAt:resultAt}}};
+  assert.equal((await readHistoricalKlines({market,now:()=>resultAt,monotonicNow:()=>0,...query})).ok,false);
 });

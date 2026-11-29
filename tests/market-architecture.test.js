@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {readFileSync,readdirSync,existsSync} from "node:fs";
 import {posix} from "node:path";
 import {WEB_ASSETS} from "../scripts/stage-web.js";
-const graph={"server/market/contract.js":[],"server/market/application.js":["./contract.js"],"server/market/binance-rest.js":["./contract.js","./klines.js"],"server/market/klines.js":["./contract.js"],"server/market/exchange-rules.js":["./contract.js"],"server/market/binance-stream.js":["./contract.js"]};
+const graph={"server/market/contract.js":[],"server/market/application.js":["./contract.js","./rest-clock.js"],"server/market/binance-rest.js":["./contract.js","./klines.js","./rest-clock.js"],"server/market/klines.js":["./contract.js","./rest-clock.js"],"server/market/rest-clock.js":["./contract.js"],"server/market/history-range.js":["./contract.js","./klines.js","./rest-clock.js"],"server/market/exchange-rules.js":["./contract.js"],"server/market/binance-stream.js":["./contract.js"]};
 function check(path,source){
   assert.doesNotMatch(source,/\b(?:import\s*\(|require\s*\(|eval\s*\(|new\s+Function\b|process\.env|localStorage|document\b|window\b|globalThis\b)/);
   const imports=[];
