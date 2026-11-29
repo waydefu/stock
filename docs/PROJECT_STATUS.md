@@ -15,10 +15,12 @@
 - M1 #65 首批：官方 Fed monetary RSS、BLS CPI/Employment Atom 固定 HTTPS 唯讀快照；發布與取得時間分離、版本/去重/更正與 point-in-time 重播、過期拒絕、自動研究請求純 metadata、首讀 baseline、XML/注入/限流/逾時反例。2026-11-29 一次性 Node CLI 實際成功讀入三來源 39 條（15/12/12），全數 STALE，0 觸發；尚無 AI、持久事件儲存/配送、常駐服務、新聞/交易所公告、預期與預期差。詳見 INTELLIGENCE.md；原 #92 head aa0f432 的五項 CI 已通過，與 #91 合併後同步候選須以新 SHA 再驗證。
 
 - 2026-11-30：#91 的 fdaa456 同提交 Quality、Browser E2E、Dependency Review、CodeQL、Native packages 已全數通過，維護者授權後已 squash merge 為 `4007e16`；#64 真實數據驗收仍 HOLD。#92 同步主線以保留兩邊契約與風險文件。
+- 2026-11-30：#92 同步 head `fd37cdf` 同提交 Quality、Browser E2E、Dependency Review、CodeQL、Native packages 全數通過，維護者授權後已 squash merge 為 `e135700`；僅首批公開情報契約合併，#65 仍 open。
+- M1 #65 第二批候選（2026-11-30）：新增固定 SEC 官方 press releases RSS 來源，嚴格 namespace/base、限定官方新聞稿路徑、數字 offset 發布時間、release number 去重/slug 更正、單 feed GUID↔ID 衝突、重播、注入與偽造證據反例；同一次 Node CLI 四源 64 條（Fed 15/BLS 12+12/SEC 25）全部 STALE、BASELINE、0 trigger、exit 0。BEA 官方 RSS HTTP 200 但本批未接入（異質舊日期/URL/XML）；Binance 官方 Announcement WebSocket 需簽名及金鑰，不接入，沒有使用未文件化 API。既有缺口與權限維持，未接 UI/AI/執行或持久化；詳見 INTELLIGENCE.md，候選 CI 待驗。
 - M1 #64 第二批候選（2026-11-29）：公開 REST 歷史已閉合 K 線、官方 exchangeInfo 版本化交易規則、有限唯讀 WS aggTrade 樣本；具明確資料品質、拒絕、固定來源、反例測試與手動 smoke 入口。尚未接 UI、執行或持久化；獨立實際 `/api/v3/time` 三次 HTTP 200、RTT 6.7–8.0 秒，時鐘閘門拒絕 `CLOCK_UNCERTAIN`，history/rules/stream smoke 均同理由 exit 1；公開 WSS 握手及 exchangeInfo 原始 schema 可達性已有獨立檢查，但不是可用行情證據。真實端點完整驗收尚未通過，維持 #64 open。其餘里程碑不晉升。
 
 ## Scope
-前端離線單次固定情境示範；僅現貨多頭意圖風控模型。後端提供手動公開 REST/有限 WS CLI（公用時間端點可連線但 clock gate 未過）、官方宏觀事件 feed CLI（一次性實讀 smoke 已成功）。無持續服務、實際撮合、持久帳本、私有交易 API、合約或槓桿、實盤。
+前端離線單次固定情境示範；僅現貨多頭意圖風控模型。後端提供手動公開 REST/有限 WS CLI（公用時間端點可連線但 clock gate 未過）、官方宏觀與監管事件 feed CLI（一次性實讀 smoke 已成功，監管來源為本批候選）。無持續服務、實際撮合、持久帳本、私有交易 API、合約或槓桿、實盤。
 
 ## Known gaps
 M1 公開行情與事件資料、M2 AI 決策與量化驗證、M3 durable paper ledger/撮合、M4 安全/風控/故障驗收、M5 未來全自動實盤的另案審批。未完成時不得顯示運作中或可交易。舊 Render 服務與外部資料處置尚無完成證據，#63 保持 open。Native 正式簽章、可重現依賴鎖與實機驗收未完成，見 DEPLOYMENT.md。

@@ -17,6 +17,6 @@
 | C-13 | 供應鏈／發行不可重現 | OPEN | npm lock、完整已核對 Cargo.lock（SHA-256 與既有 digest 相同）、cargo metadata/build --locked 及前後雜湊 gate；GitHub Actions 以完整 SHA 釘選並對照官方 tag；glib 0.18.5（GHSA-wrw7-89jp-8q8g，#82）僅存於 Linux 依賴樹，經維護者核准於 Dependency Review 單項例外，新增 Linux 交付前須移除；Gradle 驗證、SBOM、原生掃描、簽章、tag 保護、實機驗收仍待完成 |
 | C-14 | 封存或交付邊界退化 | PARTIAL | Git tree SHA 閘門、dist 白名單與瀏覽器拒絕封存資源測試、封存分支技術保護 |
 | C-15 | 跨層耦合／繞過獨立風控 | PARTIAL | 明確模組圖、獨立層級方向檢查、禁止循環與跨層反例測試、純函式測試；獨立 intelligence inventory 與市場/前端隔離；未來 adapter/權限與實際執行邊界仍需驗收 |
-| C-16 | 事件來源不完整、預期差/更正與 lookahead 偏差 | OPEN | #65 具官方 Fed/BLS 來源、發布/取得/版本時間、觀測重播、去重/更正與過期 TTL；缺來源/預期明示 null；尚需持久且可信觀測時鐘、可靠新聞/交易所公告、前向與獨立交叉驗證 |
+| C-16 | 事件來源不完整、預期差/更正與 lookahead 偏差 | OPEN | #65 具官方 Fed/BLS 來源及 SEC 官方監管新聞稿候選、發布/取得/版本時間、觀測重播、去重/更正與過期 TTL；缺預期明示 null；SEC 全部 25 則實讀驗證但未判斷資產影響，GUID 僅作 feed 內衝突檢查，長期身分/格式變更須監測；BEA 落差待限定，Binance 官方公告需金鑰簽名而不接入；尚需持久且可信觀測時鐘、可靠新聞/交易所公告、前向與獨立交叉驗證 |
 
 所有 OPEN 不得視為已解決。
