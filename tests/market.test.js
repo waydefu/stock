@@ -25,7 +25,7 @@ test("REST adapter exposes fixed public GETs only and never adds credentials",as
   const r=await readMarketSnapshot({market,now:()=>at});
   assert.equal(r.ok,true);assert.equal(r.results.length,3);
   assert.deepEqual(calls.map(c=>c[0]),["https://data-api.binance.vision/api/v3/time",...["BTCUSDT","ETHUSDT","SOLUSDT"].map(s=>"https://data-api.binance.vision/api/v3/aggTrades?symbol="+s+"&limit=1")]);
-  for(const [,opts] of calls){assert.equal(opts.method,"GET");assert.equal(opts.redirect,"error");assert.equal(opts.credentials,"omit");assert.deepEqual(opts.headers,{accept:"application/json"})}
+  for(const [,opts] of calls){assert.equal(opts.method,"GET");assert.equal(opts.redirect,"error");assert.equal(opts.credentials,"omit");assert.equal(opts.cache,"no-store");assert.deepEqual(opts.headers,{accept:"application/json"})}
   assert.equal((await market.latestTrade("BTCUSDT&x=1")).code,"UNSUPPORTED_SYMBOL");assert.equal(calls.length,4);
 });
 test("rate limit stops remaining calls; no hidden retry",async()=>{
@@ -93,4 +93,38 @@ test("trade time tolerates measured clock uncertainty (#85)",async()=>{
   assert.equal(normalizeTrade("BTCUSDT",[{...row,T:at+401}],at,400).code,"FUTURE_TRADE");
   assert.equal(normalizeTrade("BTCUSDT",[{...row,T:at+400}],at,400).ok,true);
   assert.equal(normalizeTrade("BTCUSDT",[row],at,-1).code,"INVALID_RESPONSE");
+});
+
+test("historical and exchange rules use fixed public GETs and share validation",async()=>{
+  const calls=[],market=createBinanceRest({now:()=>at,transport:async(url,opts)=>{calls.push([url.href,opts]);return json({})}});
+  const startTime=1699999800000,endTime=startTime+120000;
+  assert.equal((await market.historicalKlines({symbol:"BTCUSDT",interval:"1m",startTime,endTime})).ok,true);
+  assert.equal((await market.exchangeInfo("ETHUSDT")).ok,true);
+  assert.deepEqual(calls.map(c=>c[0]),[
+    `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1m&startTime=${startTime}&endTime=${endTime-1}&limit=2`,
+    "https://data-api.binance.vision/api/v3/exchangeInfo?symbol=ETHUSDT"
+  ]);
+  for(const [,opts] of calls){assert.equal(opts.method,"GET");assert.equal(opts.redirect,"error");assert.equal(opts.credentials,"omit");assert.equal(opts.cache,"no-store");assert.deepEqual(opts.headers,{accept:"application/json"})}
+  for(const query of [{symbol:"BTCUSDT&x=1",interval:"1m",startTime,endTime},{symbol:"BTCUSDT",interval:"../time",startTime,endTime},{symbol:"BTCUSDT",interval:"1m",startTime,endTime:startTime+101*60000}])assert.equal((await market.historicalKlines(query)).ok,false);
+  assert.equal((await market.exchangeInfo("ETHUSDT&x=1")).code,"UNSUPPORTED_SYMBOL");
+  assert.equal(calls.length,2);
+});
+test("historical and rules endpoints honor the same rate limit and ban",async()=>{
+  const startTime=1699999800000,query={symbol:"BTCUSDT",interval:"1m",startTime,endTime:startTime+60000};
+  let calls=0,time=at;
+  const market=createBinanceRest({now:()=>time,transport:async()=>{calls++;return calls===1?json({},429,{"retry-after":"10"}):json({},418)}});
+  assert.equal((await market.historicalKlines(query)).code,"RATE_LIMITED");
+  assert.equal((await market.exchangeInfo("BTCUSDT")).code,"RATE_LIMITED");
+  assert.equal(calls,1);time+=10000;
+  assert.equal((await market.exchangeInfo("BTCUSDT")).code,"IP_BANNED");
+  assert.equal((await market.historicalKlines(query)).code,"IP_BANNED");
+  assert.equal(calls,2);
+});
+
+test("decimal and sequence evidence must be exact tokens, not newline-terminated",()=>{
+  for(const ending of ["\n","\r","\u2028","\u2029"]){
+    assert.equal(normalizeTrade("BTCUSDT",[{...row,p:row.p+ending}],at).code,"INVALID_TRADE");
+    const evidence=normalizeTrade("BTCUSDT",[row],at).evidence;
+    assert.equal(compareSequence(evidence,{...evidence,sequence:evidence.sequence+ending}),"INVALID_SEQUENCE");
+  }
 });

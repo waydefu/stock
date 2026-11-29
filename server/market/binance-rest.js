@@ -1,4 +1,5 @@
 import {validSymbol,failure,validTimestamp} from "./contract.js";
+import {validateKlineRequest} from "./klines.js";
 const ORIGIN="https://data-api.binance.vision";
 const MAX_BYTES=128*1024;
 // Cleanup must not mask the original failure or extend the request deadline.
@@ -39,7 +40,7 @@ export function createBinanceRest({transport,now,timeoutMs=8000}){
     busy=true;
     try{
       const url=new URL(path,ORIGIN);url.search=new URLSearchParams(params).toString();
-      const response=await transport(url,{method:"GET",redirect:"error",credentials:"omit",headers:{accept:"application/json"},signal:AbortSignal.timeout(timeoutMs)});
+      const response=await transport(url,{method:"GET",redirect:"error",credentials:"omit",cache:"no-store",headers:{accept:"application/json"},signal:AbortSignal.timeout(timeoutMs)});
       if(response.status===418||response.status===429){
         const header=response.headers.get("retry-after");
         const wait=header&&/^\d{1,8}$/.test(header)?Number(header)*1000:60000;
@@ -61,6 +62,13 @@ export function createBinanceRest({transport,now,timeoutMs=8000}){
   // Only these fixed public GET endpoints are exposed; no arbitrary URL, API key or order path.
   return Object.freeze({
     serverTime:()=>request("/api/v3/time"),
-    latestTrade:symbol=>validSymbol(symbol)?request("/api/v3/aggTrades",{symbol,limit:"1"}):Promise.resolve(failure("UNSUPPORTED_SYMBOL"))
+    latestTrade:symbol=>validSymbol(symbol)?request("/api/v3/aggTrades",{symbol,limit:"1"}):Promise.resolve(failure("UNSUPPORTED_SYMBOL")),
+    exchangeInfo:symbol=>validSymbol(symbol)?request("/api/v3/exchangeInfo",{symbol}):Promise.resolve(failure("UNSUPPORTED_SYMBOL")),
+    historicalKlines:query=>{
+      const checked=validateKlineRequest(query);
+      if(!checked.ok)return Promise.resolve(checked);
+      const {symbol,interval,startTime,endTime,limit}=checked.query;
+      return request("/api/v3/klines",{symbol,interval,startTime:String(startTime),endTime:String(endTime-1),limit:String(limit)});
+    }
   });
 }
