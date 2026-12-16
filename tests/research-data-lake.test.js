@@ -595,3 +595,246 @@ test("12. Incremental fetch merges manifest.json, rejects bad concurrency, and i
     rmSync(tmp,{recursive:true,force:true});
   }
 });
+
+test("13. Locked holdout blocks 2025-01-01T00:00:00.015Z funding leakage on 2024-12-31 4h & 1d bars",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-funding-lock-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const writeArchived=(relPath,csvName,csvText)=>{
+      const z=buildSingleEntryZip(csvName,csvText);
+      const hex=createHash("sha256").update(z).digest("hex");
+      const full=join(rawDir,relPath);
+      mkdirSync(dirname(full),{recursive:true});
+      writeFileSync(full,z);
+      writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+    };
+
+    const bar16=Date.UTC(2024,11,31,16,0,0);
+    const bar20=Date.UTC(2024,11,31,20,0,0);
+    const dayOpen=Date.UTC(2024,11,31,0,0,0);
+    const t08=Date.UTC(2024,11,31,8,0,0);
+    const t16=Date.UTC(2024,11,31,16,0,0);
+    const tHoldout=Date.UTC(2025,0,1,0,0,0); // 1735689600000
+
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-12.zip","BTCUSDT-4h-2024-12.csv",[
+      `${bar16},93000,93500,92500,93200,100,${bar16+INTERVAL_MS["4h"]-1},9320000,500,50,4660000,0`,
+      `${bar20},93200,94000,93000,93500,100,${bar20+INTERVAL_MS["4h"]-1},9350000,500,50,4675000,0`
+    ].join("\n")+"\n");
+    writeArchived("data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2024-12.zip","BTCUSDT-1d-2024-12.csv",
+      `${dayOpen},92000,94000,91500,93500,500,${dayOpen+INTERVAL_MS["1d"]-1},46500000,2000,250,23250000,0\n`
+    );
+    writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-12.zip","BTCUSDT-fundingRate-2024-12.csv",[
+      "calc_time,funding_interval_hours,last_funding_rate",
+      `${t08+3},8,0.00010`,
+      `${t16+5},8,0.00020`
+    ].join("\n")+"\n");
+    writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2025-01.zip","BTCUSDT-fundingRate-2025-01.csv",[
+      "calc_time,funding_interval_hours,last_funding_rate",
+      `${tHoldout+15},8,0.00999`
+    ].join("\n")+"\n");
+
+    // Locked holdout: 2025-01-01 00:00:00.015 funding MUST NOT leak into 2024-12-31 20:00 4h OR 2024-12-31 1d
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:false});
+    const rows4h=runDuckdbSql(
+      dbPath,
+      "SELECT open_time_ms, funding_calc_time_ms, funding_rate, funding_settled_in_bar FROM aligned_4h_panel WHERE symbol='BTCUSDT' ORDER BY open_time_ms;",
+      {json:true}
+    );
+    assert.equal(rows4h.length,2);
+    assert.equal(rows4h[0].funding_calc_time_ms,t16+5);
+    assert.equal(rows4h[1].funding_calc_time_ms,t16+5);
+    assert.equal(rows4h[1].funding_rate,0.00020);
+    assert.equal(rows4h[1].funding_settled_in_bar,null);
+
+    const rows1d=runDuckdbSql(
+      dbPath,
+      "SELECT funding_calc_time_ms, funding_rate, funding_settled_in_bar FROM aligned_1d_panel WHERE symbol='BTCUSDT';",
+      {json:true}
+    );
+    assert.equal(rows1d.length,1);
+    assert.equal(rows1d[0].funding_calc_time_ms,t16+5);
+    assert.equal(rows1d[0].funding_rate,0.00020);
+    assert.ok(Math.abs(rows1d[0].funding_settled_in_bar-0.00030)<1e-12);
+
+    // Unlocked holdout: 2025-01-01 00:00:00.015 funding becomes visible
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:true});
+    const rows1dUnlocked=runDuckdbSql(
+      dbPath,
+      "SELECT funding_calc_time_ms, funding_rate, funding_settled_in_bar FROM aligned_1d_panel WHERE symbol='BTCUSDT';",
+      {json:true}
+    );
+    assert.equal(rows1dUnlocked[0].funding_calc_time_ms,tHoldout+15);
+    assert.equal(rows1dUnlocked[0].funding_rate,0.00999);
+    assert.ok(Math.abs(rows1dUnlocked[0].funding_settled_in_bar-(0.00010+0.00020+0.00999))<1e-12);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("14. Pinned manifest_sha256 fails closed when manifest.json is missing during ingest or verifySplitGuard",()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-pinned-missing-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const rel="data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip";
+    const zip=buildSingleEntryZip("BTCUSDT-4h-2024-01.csv",`${Date.UTC(2024,0,1,0,0,0)},40,42,39,40,10,${Date.UTC(2024,0,1,4,0,0)-1},400,50,5,200,0\n`);
+    const sha=createHash("sha256").update(zip).digest("hex");
+    const full=join(rawDir,rel);
+    mkdirSync(dirname(full),{recursive:true});
+    writeFileSync(full,zip);
+    writeFileSync(`${full}.CHECKSUM`,`${sha}  BTCUSDT-4h-2024-01.zip\n`);
+
+    const pinnedLock={...SPLITS_LOCK,manifest_sha256:"a".repeat(64)};
+    assert.throws(
+      ()=>ingestDataLake({config:CONFIG,dataDir:tmp,dbPath:join(tmp,"lake.duckdb"),splitsLock:pinnedLock}),
+      err=>err.code==="MANIFEST_MISMATCH"
+    );
+    assert.throws(
+      ()=>verifySplitGuard({splitsLock:pinnedLock,queryEndMs:Date.parse("2024-06-01T00:00:00.000Z")}),
+      err=>err.code==="MANIFEST_MISMATCH"
+    );
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("15. Relaunched LUNAUSDT (and relisted FTTUSDT) reset listing age & trailing volume on relaunch",()=>{
+  const makeDaily=(symbol,startIso,days,dailyQuoteVol)=>{
+    const startMs=Date.parse(startIso);
+    return Array.from({length:days},(_,i)=>{
+      const open=startMs+i*86400000;
+      return {symbol,interval:"1d",open_time_ms:open,close_time_ms:open+86400000-1,quote_volume:dailyQuoteVol};
+    });
+  };
+
+  const daily=[
+    ...makeDaily("BTCUSDT","2022-01-01T00:00:00.000Z",280,200_000_000),
+    ...makeDaily("LUNAUSDT","2022-01-01T00:00:00.000Z",133,50_000_000), // 2022-01-01..2022-05-13
+    ...makeDaily("LUNAUSDT","2022-05-31T00:00:00.000Z",125,30_000_000)  // 2022-05-31..2022-10-02 (LUNA 2.0)
+  ];
+
+  const months=["2022-05","2022-06","2022-07","2022-08","2022-09"];
+  const m=computeUniverseMembership({dailyKlines:daily,config:CONFIG,months});
+  const get=(month,sym)=>m.find(r=>r.as_of_month===month&&r.symbol===sym);
+
+  // Pre-collapse 2022-05: old LUNA Classic is >90d old -> SELECTED
+  assert.equal(get("2022-05","LUNAUSDT").status,"SELECTED");
+  assert.equal(get("2022-05","LUNAUSDT").listed_at_ms,Date.parse("2022-01-01T00:00:00.000Z"));
+
+  // Post-relaunch 2022-06 & 2022-07 & 2022-08: new LUNA 2.0 listed 2022-05-31 (< 90d) -> EXCLUDED
+  assert.equal(get("2022-06","LUNAUSDT").status,"EXCLUDED");
+  assert.equal(get("2022-06","LUNAUSDT").listed_at_ms,Date.parse("2022-05-31T00:00:00.000Z"));
+  assert.equal(get("2022-06","LUNAUSDT").trailing_30d_quote_vol_usdt,30_000_000);
+  assert.equal(get("2022-07","LUNAUSDT").status,"EXCLUDED");
+  assert.equal(get("2022-07","LUNAUSDT").listed_at_ms,Date.parse("2022-05-31T00:00:00.000Z"));
+  assert.equal(get("2022-08","LUNAUSDT").status,"EXCLUDED");
+
+  // 2022-09: 93 days since 2022-05-31 (>= 90d) -> eligible & SELECTED
+  assert.equal(get("2022-09","LUNAUSDT").status,"SELECTED");
+  assert.equal(get("2022-07","BTCUSDT").status,"SELECTED");
+});
+
+test("16. Aborted fetch persists already-verified artifacts to manifest.json & invalid calendar months/dates fail with INVALID_DATE",async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-partial-fetch-"));
+  try{
+    // Invalid calendar months & rolled-over dates rejected with INVALID_DATE
+    await assert.rejects(
+      ()=>fetchDataLake({
+        config:CONFIG,
+        dataDir:tmp,
+        symbols:["BTCUSDT"],
+        intervals:["4h"],
+        fromMonth:"2024-13",
+        toMonth:"2024-13",
+        skipMetrics:true,
+        fetchImpl:async()=>{throw new Error("should not fetch");}
+      }),
+      err=>err.code==="INVALID_DATE"
+    );
+    await assert.rejects(
+      ()=>fetchDataLake({
+        config:CONFIG,
+        dataDir:tmp,
+        symbols:["BTCUSDT"],
+        intervals:["4h"],
+        fromMonth:"2024-02",
+        toMonth:"2024-01",
+        skipMetrics:true,
+        fetchImpl:async()=>{throw new Error("should not fetch");}
+      }),
+      err=>err.code==="INVALID_DATE"
+    );
+    assert.throws(
+      ()=>buildVisionArtifactSpec({dataset:"spot_klines",symbol:"BTCUSDT",interval:"4h",period:"2024-00"}),
+      err=>err.code==="INVALID_DATE"
+    );
+    assert.throws(
+      ()=>buildVisionArtifactSpec({dataset:"oi_metrics",symbol:"BTCUSDT",period:"2024-02-30"}),
+      err=>err.code==="INVALID_DATE"
+    );
+
+    // Partial batch: Jan spot succeeds, Jan perp returns 503 -> manifest still records Jan spot so Feb batch + ingest succeeds
+    const makeZip=(name,row)=>{
+      const z=buildSingleEntryZip(name,row);
+      const hex=createHash("sha256").update(z).digest("hex");
+      return {z,sum:`${hex}  ${name.replace(".csv",".zip")}\n`};
+    };
+    const r1=makeZip("BTCUSDT-4h-2024-01.csv",`${Date.UTC(2024,0,1,0,0,0)},100,105,99,104,10,${Date.UTC(2024,0,1,4,0,0)-1},1020,50,5,510,0\n`);
+    const r2=makeZip("BTCUSDT-4h-2024-02.csv",`${Date.UTC(2024,1,1,0,0,0)},104,108,103,107,10,${Date.UTC(2024,1,1,4,0,0)-1},1050,50,5,525,0\n`);
+
+    await assert.rejects(
+      ()=>fetchDataLake({
+        config:CONFIG,
+        dataDir:tmp,
+        symbols:["BTCUSDT"],
+        intervals:["4h"],
+        fromMonth:"2024-01",
+        toMonth:"2024-01",
+        skipMetrics:true,
+        concurrency:1,
+        fetchImpl:async url=>{
+          if(url.includes("/spot/")){
+            return new Response(url.endsWith(".CHECKSUM")?r1.sum:r1.z,{status:200});
+          }
+          return new Response("Service Unavailable",{status:503});
+        }
+      }),
+      err=>err.code==="HTTP_ERROR"
+    );
+
+    // Batch 2 (2024-02) succeeds and merges with persisted Jan spot manifest entry
+    const res2=await fetchDataLake({
+      config:CONFIG,
+      dataDir:tmp,
+      symbols:["BTCUSDT"],
+      intervals:["4h"],
+      fromMonth:"2024-02",
+      toMonth:"2024-02",
+      skipMetrics:true,
+      concurrency:1,
+      fetchImpl:async url=>{
+        if(url.includes("/spot/")){
+          return new Response(url.endsWith(".CHECKSUM")?r2.sum:r2.z,{status:200});
+        }
+        return new Response("Not Found",{status:404});
+      }
+    });
+    assert.deepEqual(
+      res2.manifest.artifacts.filter(a=>a.status==="VERIFIED").map(a=>a.rel_path),
+      [
+        "data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip",
+        "data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-02.zip"
+      ]
+    );
+    if(hasDuckdb){
+      const ing=ingestDataLake({config:CONFIG,dataDir:tmp,dbPath:join(tmp,"lake.duckdb"),splitsLock:SPLITS_LOCK});
+      assert.equal(ing.counts.spot_klines,2);
+    }
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});

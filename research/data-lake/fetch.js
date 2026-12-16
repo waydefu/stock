@@ -53,12 +53,38 @@ export function assertAllowedOriginUrl(urlString,allowedOrigins){
   return normalized;
 }
 
-export function enumerateMonths(startMonth,endMonth){
-  if(!MONTH_RE.test(startMonth)||!MONTH_RE.test(endMonth)){
-    throw codedError("INVALID_DATE",`Invalid month range: ${startMonth}..${endMonth}`);
+function parseCalendarMonth(value){
+  if(typeof value!=="string"||!MONTH_RE.test(value)){
+    throw codedError("INVALID_DATE",`Invalid month: ${value}`);
   }
-  const [sy,sm]=startMonth.split("-").map(Number);
-  const [ey,em]=endMonth.split("-").map(Number);
+  const [y,m]=value.split("-").map(Number);
+  if(!Number.isInteger(y)||!Number.isInteger(m)||y<1970||m<1||m>12){
+    throw codedError("INVALID_DATE",`Invalid calendar month: ${value}`);
+  }
+  return [y,m];
+}
+
+function parseCalendarDay(value){
+  if(typeof value!=="string"||!DAY_RE.test(value)){
+    throw codedError("INVALID_DATE",`Invalid date: ${value}`);
+  }
+  const [y,m,d]=value.split("-").map(Number);
+  if(!Number.isInteger(y)||!Number.isInteger(m)||!Number.isInteger(d)||y<1970||m<1||m>12||d<1||d>31){
+    throw codedError("INVALID_DATE",`Invalid calendar date: ${value}`);
+  }
+  const ms=Date.UTC(y,m-1,d);
+  if(Number.isNaN(ms)||new Date(ms).toISOString().slice(0,10)!==value){
+    throw codedError("INVALID_DATE",`Invalid calendar date: ${value}`);
+  }
+  return ms;
+}
+
+export function enumerateMonths(startMonth,endMonth){
+  const [sy,sm]=parseCalendarMonth(startMonth);
+  const [ey,em]=parseCalendarMonth(endMonth);
+  if(sy>ey||(sy===ey&&sm>em)){
+    throw codedError("INVALID_DATE",`Invalid month bounds: ${startMonth}..${endMonth}`);
+  }
   const out=[];
   let y=sy,m=sm;
   while(y<ey||(y===ey&&m<=em)){
@@ -73,12 +99,9 @@ export function enumerateMonths(startMonth,endMonth){
 }
 
 export function enumerateDays(startDate,endDate){
-  if(!DAY_RE.test(startDate)||!DAY_RE.test(endDate)){
-    throw codedError("INVALID_DATE",`Invalid date range: ${startDate}..${endDate}`);
-  }
-  const startMs=Date.parse(`${startDate}T00:00:00.000Z`);
-  const endMs=Date.parse(`${endDate}T00:00:00.000Z`);
-  if(Number.isNaN(startMs)||Number.isNaN(endMs)||startMs>endMs){
+  const startMs=parseCalendarDay(startDate);
+  const endMs=parseCalendarDay(endDate);
+  if(startMs>endMs){
     throw codedError("INVALID_DATE",`Invalid date bounds: ${startDate}..${endDate}`);
   }
   const out=[];
@@ -94,17 +117,17 @@ export function buildVisionArtifactSpec({dataset,symbol,interval=null,period,bas
   let relPath;
   if(dataset==="spot_klines"){
     if(interval!=="4h"&&interval!=="1d")throw codedError("INVALID_INTERVAL",`Invalid interval: ${interval}`);
-    if(!MONTH_RE.test(period))throw codedError("INVALID_DATE",`Invalid month: ${period}`);
+    parseCalendarMonth(period);
     relPath=`data/spot/monthly/klines/${sym}/${interval}/${sym}-${interval}-${period}.zip`;
   }else if(dataset==="perp_klines"){
     if(interval!=="4h"&&interval!=="1d")throw codedError("INVALID_INTERVAL",`Invalid interval: ${interval}`);
-    if(!MONTH_RE.test(period))throw codedError("INVALID_DATE",`Invalid month: ${period}`);
+    parseCalendarMonth(period);
     relPath=`data/futures/um/monthly/klines/${sym}/${interval}/${sym}-${interval}-${period}.zip`;
   }else if(dataset==="funding_rates"){
-    if(!MONTH_RE.test(period))throw codedError("INVALID_DATE",`Invalid month: ${period}`);
+    parseCalendarMonth(period);
     relPath=`data/futures/um/monthly/fundingRate/${sym}/${sym}-fundingRate-${period}.zip`;
   }else if(dataset==="oi_metrics"){
-    if(!DAY_RE.test(period))throw codedError("INVALID_DATE",`Invalid date: ${period}`);
+    parseCalendarDay(period);
     relPath=`data/futures/um/daily/metrics/${sym}/${sym}-metrics-${period}.zip`;
   }else{
     throw codedError("INVALID_DATASET",`Unsupported dataset: ${dataset}`);
@@ -139,20 +162,29 @@ function safeJoinRaw(rawDir,relPath){
   return target;
 }
 
-async function runPool(items,concurrency,worker){
+async function runPool(items,concurrency,worker,onResult=null){
   if(!Number.isInteger(concurrency)||concurrency<1||concurrency>64){
     throw codedError("INVALID_ARG",`Invalid concurrency (expected integer 1..64): ${concurrency}`);
   }
   const results=new Array(items.length);
   let nextIndex=0;
+  let firstError=null;
   async function runner(){
-    while(nextIndex<items.length){
+    while(firstError===null&&nextIndex<items.length){
       const idx=nextIndex++;
-      results[idx]=await worker(items[idx],idx);
+      try{
+        const res=await worker(items[idx],idx);
+        results[idx]=res;
+        if(onResult)onResult(res,idx);
+      }catch(err){
+        if(firstError===null)firstError=err;
+        return;
+      }
     }
   }
   const count=Math.min(concurrency,Math.max(1,items.length));
   await Promise.all(Array.from({length:count},()=>runner()));
+  if(firstError!==null)throw firstError;
   return results;
 }
 
@@ -334,61 +366,87 @@ export async function fetchDataLake({
     }
   }
 
-  const entries=await runPool(specs,concurrency,spec=>fetchOneArtifact(spec,{rawDir,fetchImpl}));
   const manifestPath=join(dataDir,"manifest.json");
-  const mergedByPath=new Map();
+  const flushManifest=(completedEntries)=>{
+    const mergedByPath=new Map();
 
-  if(existsSync(manifestPath)){
-    try{
-      const prev=JSON.parse(readFileSync(manifestPath,"utf8"));
-      if(Array.isArray(prev.artifacts)){
-        for(const item of prev.artifacts){
-          if(item&&typeof item.rel_path==="string"){
-            if(item.status==="VERIFIED"){
-              const prevZip=safeJoinRaw(rawDir,item.rel_path);
-              if(!existsSync(prevZip))continue;
+    if(existsSync(manifestPath)){
+      try{
+        const prev=JSON.parse(readFileSync(manifestPath,"utf8"));
+        if(Array.isArray(prev.artifacts)){
+          for(const item of prev.artifacts){
+            if(item&&typeof item.rel_path==="string"){
+              if(item.status==="VERIFIED"){
+                const prevZip=safeJoinRaw(rawDir,item.rel_path);
+                if(!existsSync(prevZip))continue;
+              }
+              mergedByPath.set(item.rel_path,item);
             }
-            mergedByPath.set(item.rel_path,item);
           }
         }
+      }catch{
+        // Overwrite corrupted prior manifest with freshly verified set
       }
-    }catch{
-      // Overwrite corrupted prior manifest with freshly verified set
     }
-  }
 
-  for(const e of entries){
-    mergedByPath.set(e.relPath,{
-      dataset:e.dataset,
-      symbol:e.symbol,
-      interval:e.interval,
-      period:e.period,
-      status:e.status,
-      sha256:e.sha256,
-      bytes:e.bytes,
-      rel_path:e.relPath
-    });
-  }
+    for(const e of completedEntries){
+      if(!e)continue;
+      mergedByPath.set(e.relPath,{
+        dataset:e.dataset,
+        symbol:e.symbol,
+        interval:e.interval,
+        period:e.period,
+        status:e.status,
+        sha256:e.sha256,
+        bytes:e.bytes,
+        rel_path:e.relPath
+      });
+    }
 
-  const allArtifacts=[...mergedByPath.values()].sort((a,b)=>a.rel_path.localeCompare(b.rel_path));
-  const counts={
-    total:allArtifacts.length,
-    verified:allArtifacts.filter(e=>e.status==="VERIFIED").length,
-    cached:entries.filter(e=>e.cached).length,
-    not_available:allArtifacts.filter(e=>e.status==="NOT_AVAILABLE").length
+    const allArtifacts=[...mergedByPath.values()].sort((a,b)=>a.rel_path.localeCompare(b.rel_path));
+    const counts={
+      total:allArtifacts.length,
+      verified:allArtifacts.filter(e=>e.status==="VERIFIED").length,
+      cached:completedEntries.filter(e=>e?.cached).length,
+      not_available:allArtifacts.filter(e=>e.status==="NOT_AVAILABLE").length
+    };
+
+    const manifest={
+      schema_version:1,
+      source_origin:baseOrigin,
+      window:{from_month:fromMonth,to_month:toMonth},
+      counts,
+      artifacts:allArtifacts
+    };
+
+    const manifestJson=JSON.stringify(manifest,null,2)+"\n";
+    const tmpManifest=`${manifestPath}.tmp`;
+    try{
+      writeFileSync(tmpManifest,manifestJson,"utf8");
+      renameSync(tmpManifest,manifestPath);
+    }catch(err){
+      rmSync(tmpManifest,{force:true});
+      throw err;
+    }
+    const manifestSha256=createHash("sha256").update(manifestJson).digest("hex");
+    return {manifestPath,manifestSha256,manifest};
   };
 
-  const manifest={
-    schema_version:1,
-    source_origin:baseOrigin,
-    window:{from_month:fromMonth,to_month:toMonth},
-    counts,
-    artifacts:allArtifacts
-  };
+  const completedEntries=[];
+  let entries;
+  try{
+    entries=await runPool(
+      specs,
+      concurrency,
+      spec=>fetchOneArtifact(spec,{rawDir,fetchImpl}),
+      res=>{completedEntries.push(res);}
+    );
+  }catch(err){
+    if(completedEntries.some(e=>e.status==="VERIFIED")){
+      flushManifest(completedEntries);
+    }
+    throw err;
+  }
 
-  const manifestJson=JSON.stringify(manifest,null,2)+"\n";
-  writeFileSync(manifestPath,manifestJson,"utf8");
-  const manifestSha256=createHash("sha256").update(manifestJson).digest("hex");
-
-  return {manifestPath,manifestSha256,manifest};
+  return flushManifest(entries);
 }

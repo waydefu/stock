@@ -76,12 +76,14 @@
     "LUNAUSDT": {
       "status": "PERP_DELISTED_SPOT_RELAUNCH",
       "perp_delisted_month": "2022-05",
-      "note": "Perp delisted in 2022-05; spot crashed and relaunched"
+      "relaunched_at_iso": "2022-05-31T00:00:00.000Z",
+      "note": "Perp delisted in 2022-05; old LUNA Classic halted 2022-05-13 and new LUNA 2.0 launched 2022-05-31 (listing age and trailing stats reset on relaunch)"
     },
     "FTTUSDT": {
       "status": "COLLAPSED",
       "event_month": "2022-11",
-      "note": "Nov 2022 FTX collapse"
+      "relaunched_at_iso": "2023-09-22T00:00:00.000Z",
+      "note": "Nov 2022 FTX collapse (spot halted 2022-11-15); relisted on Binance Spot 2023-09-22 (listing age and trailing stats reset on relisting)"
     }
   },
   "universe_rules": {

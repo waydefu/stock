@@ -65,8 +65,8 @@ export function verifySplitGuard({splitsLock,queryEndMs,unlockHoldout=false,mani
         `manifest.json SHA-256 mismatch: expected ${splitsLock.manifest_sha256}, got ${actualManifestSha256}`
       );
     }
-  }else if(splitsLock.manifest_sha256&&manifestPath){
-    throw codedError("MANIFEST_MISMATCH",`Missing manifest.json at ${manifestPath}`);
+  }else if(splitsLock.manifest_sha256){
+    throw codedError("MANIFEST_MISMATCH",`Missing manifest.json at ${manifestPath||"(unspecified)"}`);
   }
 
   const trainStartMs=splitsLock.splits.TRAIN?.start_ms;
@@ -141,8 +141,15 @@ export function computeUniverseMembership({dailyKlines,config,months}){
       }
       const lc=lifecycle[symbol]||null;
       const aliasOf=lc?.alias_of??null;
+      const relaunchedAtMs=lc?.relaunched_at_iso?Date.parse(lc.relaunched_at_iso):NaN;
+      const effectivePriorRows=Number.isFinite(relaunchedAtMs)&&monthStartMs>=relaunchedAtMs
+        ?priorRows.filter(r=>r.open_time_ms>=relaunchedAtMs)
+        :priorRows;
+      if(effectivePriorRows.length===0){
+        continue;
+      }
 
-      let effectiveListedAtMs=priorRows[0].open_time_ms;
+      let effectiveListedAtMs=effectivePriorRows[0].open_time_ms;
       if(aliasOf&&lc?.effective_month&&asOfMonth>=lc.effective_month){
         const predRows=(bySymbol.get(aliasOf)||[]).filter(r=>r.close_time_ms<monthStartMs);
         if(predRows.length>0){
@@ -150,7 +157,7 @@ export function computeUniverseMembership({dailyKlines,config,months}){
         }
       }
 
-      const trailingRows=priorRows.filter(r=>r.open_time_ms>=windowStartMs);
+      const trailingRows=effectivePriorRows.filter(r=>r.open_time_ms>=windowStartMs);
       let trailingQuoteVol=trailingRows.reduce((acc,r)=>acc+r.quote_volume,0);
       let daysPresent=trailingRows.length;
       if(aliasOf&&lc?.effective_month&&asOfMonth>=lc.effective_month&&daysPresent<rules.trailing_days){
@@ -321,8 +328,11 @@ export function ingestDataLake({
       );
     }
     const parsedManifest=JSON.parse(manifestRaw.toString("utf8"));
+    if(!Array.isArray(parsedManifest.artifacts)){
+      throw codedError("MANIFEST_MISMATCH","Malformed manifest.json: artifacts array missing");
+    }
     expectedManifestByPath=new Map();
-    for(const item of parsedManifest.artifacts||[]){
+    for(const item of parsedManifest.artifacts){
       if(item?.status==="VERIFIED"&&typeof item.rel_path==="string"){
         expectedManifestByPath.set(item.rel_path,item);
       }
@@ -338,6 +348,11 @@ export function ingestDataLake({
         throw codedError("MANIFEST_MISMATCH",`Archive listed in manifest.json missing from rawDir: ${rel}`);
       }
     }
+  }else if(effectiveSplits.manifest_sha256){
+    throw codedError(
+      "MANIFEST_MISMATCH",
+      `Pinned manifest_sha256 (${effectiveSplits.manifest_sha256}) requires manifest.json at ${manifestPath||"(unspecified)"}`
+    );
   }
 
   const spotByKey=new Map();
@@ -360,7 +375,7 @@ export function ingestDataLake({
     const actualSha=verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
     if(expectedManifestByPath){
       const expected=expectedManifestByPath.get(relPath);
-      if(expected.sha256&&expected.sha256!==actualSha){
+      if(!expected||typeof expected.sha256!=="string"||expected.sha256!==actualSha){
         throw codedError("MANIFEST_MISMATCH",`Archive SHA-256 differs from manifest.json for ${relPath}`);
       }
     }

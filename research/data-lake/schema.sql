@@ -100,7 +100,13 @@ CREATE TABLE IF NOT EXISTS ingest_anomalies (
 );
 
 CREATE OR REPLACE VIEW aligned_4h_panel AS
-WITH bars AS (
+WITH meta AS (
+  SELECT
+    COALESCE(MAX(holdout_unlocked), FALSE) AS holdout_unlocked,
+    COALESCE(MIN(holdout_start_ms), 0) AS holdout_start_ms
+  FROM lake_meta
+),
+bars AS (
   SELECT
     COALESCE(s.symbol, p.symbol) AS symbol,
     '4h' AS interval,
@@ -166,6 +172,7 @@ SELECT
     ELSE NULL
   END AS alt_btc_close
 FROM bars b
+CROSS JOIN meta m
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -176,6 +183,10 @@ LEFT JOIN LATERAL (
   WHERE f.symbol = b.symbol
     AND f.settlement_slot_ms <= b.event_at_ms
     AND f.settlement_slot_ms >= b.event_at_ms - 28800000
+    AND (
+      m.holdout_unlocked
+      OR (f.settlement_slot_ms < m.holdout_start_ms AND f.calc_time_ms < m.holdout_start_ms)
+    )
   ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
   LIMIT 1
 ) fund ON TRUE
@@ -186,6 +197,10 @@ LEFT JOIN LATERAL (
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms > b.open_time_ms
     AND f2.settlement_slot_ms <= b.event_at_ms
+    AND (
+      m.holdout_unlocked
+      OR (f2.settlement_slot_ms < m.holdout_start_ms AND f2.calc_time_ms < m.holdout_start_ms)
+    )
 ) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
@@ -193,16 +208,24 @@ LEFT JOIN oi_metrics oi
  AND oi.open_time_ms = b.open_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms
  AND oi.oi_last_create_time_ms <= b.close_time_ms
+ AND (m.holdout_unlocked OR oi.oi_last_create_time_ms < m.holdout_start_ms)
 LEFT JOIN spot_klines btc
   ON btc.symbol = 'BTCUSDT'
  AND btc.interval = '4h'
  AND btc.open_time_ms = b.open_time_ms
  AND btc.close_time_ms <= b.close_time_ms
-WHERE (SELECT COALESCE(MAX(holdout_unlocked), FALSE) FROM lake_meta)
-   OR b.open_time_ms < (SELECT COALESCE(MIN(holdout_start_ms), 0) FROM lake_meta);
+ AND (m.holdout_unlocked OR btc.close_time_ms < m.holdout_start_ms)
+WHERE m.holdout_unlocked
+   OR (b.open_time_ms < m.holdout_start_ms AND b.close_time_ms < m.holdout_start_ms);
 
 CREATE OR REPLACE VIEW aligned_1d_panel AS
-WITH bars AS (
+WITH meta AS (
+  SELECT
+    COALESCE(MAX(holdout_unlocked), FALSE) AS holdout_unlocked,
+    COALESCE(MIN(holdout_start_ms), 0) AS holdout_start_ms
+  FROM lake_meta
+),
+bars AS (
   SELECT
     COALESCE(s.symbol, p.symbol) AS symbol,
     '1d' AS interval,
@@ -268,6 +291,7 @@ SELECT
     ELSE NULL
   END AS alt_btc_close
 FROM bars b
+CROSS JOIN meta m
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -278,6 +302,10 @@ LEFT JOIN LATERAL (
   WHERE f.symbol = b.symbol
     AND f.settlement_slot_ms <= b.event_at_ms
     AND f.settlement_slot_ms >= b.event_at_ms - 28800000
+    AND (
+      m.holdout_unlocked
+      OR (f.settlement_slot_ms < m.holdout_start_ms AND f.calc_time_ms < m.holdout_start_ms)
+    )
   ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
   LIMIT 1
 ) fund ON TRUE
@@ -288,6 +316,10 @@ LEFT JOIN LATERAL (
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms > b.open_time_ms
     AND f2.settlement_slot_ms <= b.event_at_ms
+    AND (
+      m.holdout_unlocked
+      OR (f2.settlement_slot_ms < m.holdout_start_ms AND f2.calc_time_ms < m.holdout_start_ms)
+    )
 ) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
@@ -295,10 +327,12 @@ LEFT JOIN oi_metrics oi
  AND oi.open_time_ms = b.open_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms
  AND oi.oi_last_create_time_ms <= b.close_time_ms
+ AND (m.holdout_unlocked OR oi.oi_last_create_time_ms < m.holdout_start_ms)
 LEFT JOIN spot_klines btc
   ON btc.symbol = 'BTCUSDT'
  AND btc.interval = '1d'
  AND btc.open_time_ms = b.open_time_ms
  AND btc.close_time_ms <= b.close_time_ms
-WHERE (SELECT COALESCE(MAX(holdout_unlocked), FALSE) FROM lake_meta)
-   OR b.open_time_ms < (SELECT COALESCE(MIN(holdout_start_ms), 0) FROM lake_meta);
+ AND (m.holdout_unlocked OR btc.close_time_ms < m.holdout_start_ms)
+WHERE m.holdout_unlocked
+   OR (b.open_time_ms < m.holdout_start_ms AND b.close_time_ms < m.holdout_start_ms);
