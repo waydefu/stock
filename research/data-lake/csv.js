@@ -42,8 +42,9 @@ function parseSignedDecimal(raw,field){
 
 function parseNullableDecimal(raw,field){
   const s=String(raw??"").trim();
-  if(s==="")return null;
-  return parseUnsignedDecimal(s,field);
+  const unquoted=(s.startsWith('"')&&s.endsWith('"')&&s.length>=2)?s.slice(1,-1).trim():s;
+  if(unquoted===""||unquoted.toUpperCase()==="NULL"||unquoted.toUpperCase()==="NAN")return null;
+  return parseUnsignedDecimal(unquoted,field);
 }
 
 function parseStrictInt(raw,field){
@@ -398,7 +399,7 @@ export function parseMetricsRow(line,{expectedSymbol=null,sourceFile=""}){
   }
   const createTimeMs=parseUtcDateTime(cols[0]);
   const symbol=cols[1].trim();
-  if(!/^[A-Z0-9]{2,20}USDT$/.test(symbol)){
+  if(!/^[A-Z0-9]{1,20}USDT$/.test(symbol)){
     throw codedError("INVALID_SYMBOL",`Invalid metrics symbol: ${symbol}`);
   }
   if(expectedSymbol&&symbol!==expectedSymbol){

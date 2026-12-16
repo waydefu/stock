@@ -135,10 +135,10 @@ test("4. Decimal / OHLC invariants + negative funding rate + nullable metrics",(
   const parsedFunding=parseFundingCsv({symbol:"BTCUSDT",csvText:fundingCsv});
   assert.equal(parsedFunding.rows[0].last_funding_rate,-0.000125);
 
-  // Metrics blank ratios preserved as null + strict UTC parsing
+  // Metrics blank & quoted empty ("") ratios preserved as null + strict UTC parsing
   const metricsCsv=[
     "create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio",
-    "2024-01-01 03:55:00,BTCUSDT,12345.6,500000000,,,,1.12"
+    '2024-01-01 03:55:00,BTCUSDT,12345.6,500000000,"",,NULL,1.12'
   ].join("\n");
   const parsedMetrics=parseMetricsCsv({symbol:"BTCUSDT",csvText:metricsCsv});
   assert.equal(parsedMetrics.rows[0].create_time_ms,Date.UTC(2024,0,1,3,55,0));
