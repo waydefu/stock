@@ -36,6 +36,29 @@ function splitCsvFlag(value){
   return String(value).split(",").map(s=>s.trim()).filter(Boolean);
 }
 
+export function parseBoolFlag(value,flagName){
+  if(value===undefined)return false;
+  if(value===true)return true;
+  if(value===false)return false;
+  const s=String(value).trim().toLowerCase();
+  if(s==="true"||s==="1")return true;
+  if(s==="false"||s==="0")return false;
+  throw new Error(`INVALID_ARG: Invalid boolean value for --${flagName}: ${value}`);
+}
+
+export function parsePositiveIntFlag(value,flagName,defaultValue){
+  if(value===undefined)return defaultValue;
+  const s=String(value).trim();
+  if(!/^\d+$/.test(s)){
+    throw new Error(`INVALID_ARG: Expected positive integer for --${flagName}, got: ${value}`);
+  }
+  const n=Number(s);
+  if(!Number.isSafeInteger(n)||n<1){
+    throw new Error(`INVALID_ARG: Expected positive integer for --${flagName}, got: ${value}`);
+  }
+  return n;
+}
+
 function loadJson(path){
   return JSON.parse(readFileSync(path,"utf8"));
 }
@@ -59,12 +82,12 @@ async function main(){
       intervals:intervals.length>0?intervals:config.intervals,
       fromMonth:flags.from||config.date_window.start_month,
       toMonth:flags.to||config.date_window.end_month,
-      skipMetrics:Boolean(flags["skip-metrics"]),
+      skipMetrics:parseBoolFlag(flags["skip-metrics"],"skip-metrics"),
       metricsSymbols,
       metricsFrom:flags["metrics-from"]||null,
       metricsTo:flags["metrics-to"]||null,
-      metricsDays:flags["metrics-days"]?Number(flags["metrics-days"]):null,
-      concurrency:flags.concurrency?Number(flags.concurrency):6
+      metricsDays:flags["metrics-days"]!==undefined?parsePositiveIntFlag(flags["metrics-days"],"metrics-days",null):null,
+      concurrency:parsePositiveIntFlag(flags.concurrency,"concurrency",6)
     });
     console.log(JSON.stringify({
       command:"fetch",
@@ -76,10 +99,13 @@ async function main(){
   }
 
   if(command==="ingest"){
+    const unlockHoldout=parseBoolFlag(flags["unlock-holdout"],"unlock-holdout");
     const result=ingestDataLake({
       config,
       dataDir,
-      dbPath
+      dbPath,
+      splitsLock,
+      unlockHoldout
     });
     console.log(JSON.stringify({command:"ingest",...result},null,2));
     return;
@@ -97,10 +123,10 @@ async function main(){
     const res=verifySplitGuard({
       splitsLock,
       queryEndMs,
-      unlockHoldout:Boolean(flags["unlock-holdout"]),
+      unlockHoldout:parseBoolFlag(flags["unlock-holdout"],"unlock-holdout"),
       manifestPath
     });
-    if(flags["lock-manifest"]&&res.manifestSha256){
+    if(parseBoolFlag(flags["lock-manifest"],"lock-manifest")&&res.manifestSha256){
       const updated={...splitsLock,manifest_sha256:res.manifestSha256};
       writeFileSync(splitsPath,JSON.stringify(updated,null,2)+"\n","utf8");
     }
@@ -119,7 +145,9 @@ async function main(){
   process.exitCode=1;
 }
 
-main().catch(err=>{
-  console.error(err.message);
-  process.exitCode=1;
-});
+if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  main().catch(err=>{
+    console.error(err.message);
+    process.exitCode=1;
+  });
+}

@@ -140,6 +140,9 @@ function safeJoinRaw(rawDir,relPath){
 }
 
 async function runPool(items,concurrency,worker){
+  if(!Number.isInteger(concurrency)||concurrency<1||concurrency>64){
+    throw codedError("INVALID_ARG",`Invalid concurrency (expected integer 1..64): ${concurrency}`);
+  }
   const results=new Array(items.length);
   let nextIndex=0;
   async function runner(){
@@ -148,7 +151,7 @@ async function runPool(items,concurrency,worker){
       results[idx]=await worker(items[idx],idx);
     }
   }
-  const count=Math.min(Math.max(1,concurrency),Math.max(1,items.length));
+  const count=Math.min(concurrency,Math.max(1,items.length));
   await Promise.all(Array.from({length:count},()=>runner()));
   return results;
 }
@@ -332,21 +335,30 @@ export async function fetchDataLake({
   }
 
   const entries=await runPool(specs,concurrency,spec=>fetchOneArtifact(spec,{rawDir,fetchImpl}));
-  entries.sort((a,b)=>a.relPath.localeCompare(b.relPath));
+  const manifestPath=join(dataDir,"manifest.json");
+  const mergedByPath=new Map();
 
-  const counts={
-    total:entries.length,
-    verified:entries.filter(e=>e.status==="VERIFIED").length,
-    cached:entries.filter(e=>e.cached).length,
-    not_available:entries.filter(e=>e.status==="NOT_AVAILABLE").length
-  };
+  if(existsSync(manifestPath)){
+    try{
+      const prev=JSON.parse(readFileSync(manifestPath,"utf8"));
+      if(Array.isArray(prev.artifacts)){
+        for(const item of prev.artifacts){
+          if(item&&typeof item.rel_path==="string"){
+            if(item.status==="VERIFIED"){
+              const prevZip=safeJoinRaw(rawDir,item.rel_path);
+              if(!existsSync(prevZip))continue;
+            }
+            mergedByPath.set(item.rel_path,item);
+          }
+        }
+      }
+    }catch{
+      // Overwrite corrupted prior manifest with freshly verified set
+    }
+  }
 
-  const manifest={
-    schema_version:1,
-    source_origin:baseOrigin,
-    window:{from_month:fromMonth,to_month:toMonth},
-    counts,
-    artifacts:entries.map(e=>({
+  for(const e of entries){
+    mergedByPath.set(e.relPath,{
       dataset:e.dataset,
       symbol:e.symbol,
       interval:e.interval,
@@ -355,11 +367,26 @@ export async function fetchDataLake({
       sha256:e.sha256,
       bytes:e.bytes,
       rel_path:e.relPath
-    }))
+    });
+  }
+
+  const allArtifacts=[...mergedByPath.values()].sort((a,b)=>a.rel_path.localeCompare(b.rel_path));
+  const counts={
+    total:allArtifacts.length,
+    verified:allArtifacts.filter(e=>e.status==="VERIFIED").length,
+    cached:entries.filter(e=>e.cached).length,
+    not_available:allArtifacts.filter(e=>e.status==="NOT_AVAILABLE").length
+  };
+
+  const manifest={
+    schema_version:1,
+    source_origin:baseOrigin,
+    window:{from_month:fromMonth,to_month:toMonth},
+    counts,
+    artifacts:allArtifacts
   };
 
   const manifestJson=JSON.stringify(manifest,null,2)+"\n";
-  const manifestPath=join(dataDir,"manifest.json");
   writeFileSync(manifestPath,manifestJson,"utf8");
   const manifestSha256=createHash("sha256").update(manifestJson).digest("hex");
 

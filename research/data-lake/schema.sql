@@ -1,3 +1,10 @@
+CREATE TABLE IF NOT EXISTS lake_meta (
+  id INTEGER PRIMARY KEY,
+  holdout_start_ms BIGINT NOT NULL,
+  holdout_unlocked BOOLEAN NOT NULL,
+  manifest_sha256 VARCHAR
+);
+
 CREATE TABLE IF NOT EXISTS spot_klines (
   symbol VARCHAR NOT NULL,
   interval VARCHAR NOT NULL,
@@ -106,12 +113,12 @@ WITH bars AS (
     s.close AS spot_close,
     s.volume AS spot_volume,
     s.quote_volume AS spot_quote_volume,
-    p.open AS perp_open,
-    p.high AS perp_high,
-    p.low AS perp_low,
-    p.close AS perp_close,
-    p.volume AS perp_volume,
-    p.quote_volume AS perp_quote_volume
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.open ELSE NULL END AS perp_open,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.high ELSE NULL END AS perp_high,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.low ELSE NULL END AS perp_low,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.close ELSE NULL END AS perp_close,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.volume ELSE NULL END AS perp_volume,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.quote_volume ELSE NULL END AS perp_quote_volume
   FROM (SELECT * FROM spot_klines WHERE interval = '4h') s
   FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '4h') p
     ON s.symbol = p.symbol
@@ -139,7 +146,7 @@ SELECT
   fund.funding_settlement_slot_ms,
   fund.funding_interval_hours,
   fund.funding_rate,
-  fsum.funding_settled_in_bar,
+  fund_bar.funding_settled_in_bar,
   oi.oi_last_create_time_ms,
   oi.sum_open_interest,
   oi.sum_open_interest_value,
@@ -179,7 +186,7 @@ LEFT JOIN LATERAL (
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms > b.open_time_ms
     AND f2.settlement_slot_ms <= b.event_at_ms
-) fsum ON TRUE
+) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '4h'
@@ -189,7 +196,10 @@ LEFT JOIN oi_metrics oi
 LEFT JOIN spot_klines btc
   ON btc.symbol = 'BTCUSDT'
  AND btc.interval = '4h'
- AND btc.open_time_ms = b.open_time_ms;
+ AND btc.open_time_ms = b.open_time_ms
+ AND btc.close_time_ms <= b.close_time_ms
+WHERE (SELECT COALESCE(MAX(holdout_unlocked), FALSE) FROM lake_meta)
+   OR b.open_time_ms < (SELECT COALESCE(MIN(holdout_start_ms), 0) FROM lake_meta);
 
 CREATE OR REPLACE VIEW aligned_1d_panel AS
 WITH bars AS (
@@ -205,12 +215,12 @@ WITH bars AS (
     s.close AS spot_close,
     s.volume AS spot_volume,
     s.quote_volume AS spot_quote_volume,
-    p.open AS perp_open,
-    p.high AS perp_high,
-    p.low AS perp_low,
-    p.close AS perp_close,
-    p.volume AS perp_volume,
-    p.quote_volume AS perp_quote_volume
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.open ELSE NULL END AS perp_open,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.high ELSE NULL END AS perp_high,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.low ELSE NULL END AS perp_low,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.close ELSE NULL END AS perp_close,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.volume ELSE NULL END AS perp_volume,
+    CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.quote_volume ELSE NULL END AS perp_quote_volume
   FROM (SELECT * FROM spot_klines WHERE interval = '1d') s
   FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '1d') p
     ON s.symbol = p.symbol
@@ -238,7 +248,7 @@ SELECT
   fund.funding_settlement_slot_ms,
   fund.funding_interval_hours,
   fund.funding_rate,
-  fsum.funding_settled_in_bar,
+  fund_bar.funding_settled_in_bar,
   oi.oi_last_create_time_ms,
   oi.sum_open_interest,
   oi.sum_open_interest_value,
@@ -278,7 +288,7 @@ LEFT JOIN LATERAL (
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms > b.open_time_ms
     AND f2.settlement_slot_ms <= b.event_at_ms
-) fsum ON TRUE
+) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '1d'
@@ -288,4 +298,7 @@ LEFT JOIN oi_metrics oi
 LEFT JOIN spot_klines btc
   ON btc.symbol = 'BTCUSDT'
  AND btc.interval = '1d'
- AND btc.open_time_ms = b.open_time_ms;
+ AND btc.open_time_ms = b.open_time_ms
+ AND btc.close_time_ms <= b.close_time_ms
+WHERE (SELECT COALESCE(MAX(holdout_unlocked), FALSE) FROM lake_meta)
+   OR b.open_time_ms < (SELECT COALESCE(MIN(holdout_start_ms), 0) FROM lake_meta);

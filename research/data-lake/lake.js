@@ -69,13 +69,29 @@ export function verifySplitGuard({splitsLock,queryEndMs,unlockHoldout=false,mani
     throw codedError("MANIFEST_MISMATCH",`Missing manifest.json at ${manifestPath}`);
   }
 
+  const trainStartMs=splitsLock.splits.TRAIN?.start_ms;
   const holdoutStartMs=splitsLock.splits.LOCKED_HOLDOUT.start_ms;
+  const holdoutEndMs=splitsLock.splits.LOCKED_HOLDOUT.end_ms;
   const isUnlocked=Boolean(unlockHoldout||splitsLock.holdout_unlocked);
-  if(Number.isFinite(queryEndMs)&&queryEndMs>=holdoutStartMs&&!isUnlocked){
-    throw codedError(
-      "HOLDOUT_LOCKED",
-      `Query end (${new Date(queryEndMs).toISOString()}) touches LOCKED_HOLDOUT (>= ${splitsLock.splits.LOCKED_HOLDOUT.start_iso}); pass --unlock-holdout to override`
-    );
+  if(Number.isFinite(queryEndMs)){
+    if(Number.isFinite(trainStartMs)&&queryEndMs<trainStartMs){
+      throw codedError(
+        "OUT_OF_RANGE",
+        `Query end (${new Date(queryEndMs).toISOString()}) precedes TRAIN start (${splitsLock.splits.TRAIN.start_iso})`
+      );
+    }
+    if(Number.isFinite(holdoutEndMs)&&queryEndMs>=holdoutEndMs){
+      throw codedError(
+        "OUT_OF_RANGE",
+        `Query end (${new Date(queryEndMs).toISOString()}) is at or past exclusive LOCKED_HOLDOUT end (${splitsLock.splits.LOCKED_HOLDOUT.end_iso})`
+      );
+    }
+    if(queryEndMs>=holdoutStartMs&&!isUnlocked){
+      throw codedError(
+        "HOLDOUT_LOCKED",
+        `Query end (${new Date(queryEndMs).toISOString()}) touches LOCKED_HOLDOUT (>= ${splitsLock.splits.LOCKED_HOLDOUT.start_iso}); pass --unlock-holdout to override`
+      );
+    }
   }
 
   let split="TRAIN";
@@ -147,7 +163,14 @@ export function computeUniverseMembership({dailyKlines,config,months}){
       }
       const listedDays=(monthStartMs-effectiveListedAtMs)/DAY_MS;
 
-      if(lc?.migrated_to&&lc.effective_month&&asOfMonth>=lc.effective_month){
+      const isMigrated=Boolean(
+        lc?.migrated_to&&(
+          lc.migrated_at_iso
+            ?monthStartMs>=Date.parse(lc.migrated_at_iso)
+            :(lc.effective_month&&asOfMonth>=lc.effective_month)
+        )
+      );
+      if(isMigrated){
         nonCandidates.push({
           as_of_month:asOfMonth,
           symbol,
@@ -158,7 +181,12 @@ export function computeUniverseMembership({dailyKlines,config,months}){
         });
         continue;
       }
-      if(lc?.delisted_month&&asOfMonth>=lc.delisted_month){
+      const isDelisted=Boolean(
+        lc?.delisted_at_iso
+          ?monthStartMs>=Date.parse(lc.delisted_at_iso)
+          :(lc?.delisted_month&&asOfMonth>=lc.delisted_month)
+      );
+      if(isDelisted){
         nonCandidates.push({
           as_of_month:asOfMonth,
           symbol,
@@ -262,11 +290,55 @@ export function ingestDataLake({
   dataDir,
   dbPath=join(dataDir,"lake.duckdb"),
   schemaPath=new URL("./schema.sql",import.meta.url),
+  splitsLock=null,
+  unlockHoldout=false,
+  manifestPath=join(dataDir,"manifest.json"),
   duckdbBin=null
 }){
   const rawDir=join(dataDir,"raw");
   const tmpDir=join(dataDir,".tmp");
+  if(!existsSync(rawDir)){
+    throw codedError("NO_RAW_DATA",`Raw data directory does not exist: ${rawDir}`);
+  }
   const zipFiles=collectRawZipFiles(rawDir);
+  if(zipFiles.length===0){
+    throw codedError("NO_RAW_DATA",`No verified .zip archives found under ${rawDir}`);
+  }
+
+  const effectiveSplits=splitsLock||JSON.parse(readFileSync(new URL("./splits.lock.json",import.meta.url),"utf8"));
+  const holdoutStartMs=effectiveSplits.splits.LOCKED_HOLDOUT.start_ms;
+  const holdoutUnlocked=Boolean(unlockHoldout||effectiveSplits.holdout_unlocked);
+
+  let manifestSha256=null;
+  let expectedManifestByPath=null;
+  if(manifestPath&&existsSync(manifestPath)){
+    const manifestRaw=readFileSync(manifestPath);
+    manifestSha256=createHash("sha256").update(manifestRaw).digest("hex");
+    if(effectiveSplits.manifest_sha256&&effectiveSplits.manifest_sha256!==manifestSha256){
+      throw codedError(
+        "MANIFEST_MISMATCH",
+        `manifest.json SHA-256 mismatch: expected ${effectiveSplits.manifest_sha256}, got ${manifestSha256}`
+      );
+    }
+    const parsedManifest=JSON.parse(manifestRaw.toString("utf8"));
+    expectedManifestByPath=new Map();
+    for(const item of parsedManifest.artifacts||[]){
+      if(item?.status==="VERIFIED"&&typeof item.rel_path==="string"){
+        expectedManifestByPath.set(item.rel_path,item);
+      }
+    }
+    const onDiskRelPaths=new Set(zipFiles.map(z=>z.slice(rawDir.length+1).replaceAll("\\","/")));
+    for(const rel of onDiskRelPaths){
+      if(!expectedManifestByPath.has(rel)){
+        throw codedError("MANIFEST_MISMATCH",`Unlisted archive in rawDir not present in manifest.json: ${rel}`);
+      }
+    }
+    for(const rel of expectedManifestByPath.keys()){
+      if(!onDiskRelPaths.has(rel)){
+        throw codedError("MANIFEST_MISMATCH",`Archive listed in manifest.json missing from rawDir: ${rel}`);
+      }
+    }
+  }
 
   const spotByKey=new Map();
   const perpByKey=new Map();
@@ -285,7 +357,13 @@ export function ingestDataLake({
       throw codedError("INVALID_CHECKSUM",`Missing checksum file for ${relPath}`);
     }
     const sumText=readFileSync(checksumPath,"utf8");
-    verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
+    const actualSha=verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
+    if(expectedManifestByPath){
+      const expected=expectedManifestByPath.get(relPath);
+      if(expected.sha256&&expected.sha256!==actualSha){
+        throw codedError("MANIFEST_MISMATCH",`Archive SHA-256 differs from manifest.json for ${relPath}`);
+      }
+    }
 
     const {content}=extractSingleFileZip(zipBuf);
     const csvText=content.toString("utf8");
@@ -433,6 +511,9 @@ export function ingestDataLake({
     const schemaSql=readFileSync(schemaPath,"utf8");
     const loadSql=`
 ${schemaSql}
+DELETE FROM lake_meta;
+INSERT INTO lake_meta (id, holdout_start_ms, holdout_unlocked, manifest_sha256)
+VALUES (1, ${holdoutStartMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
 DELETE FROM spot_klines;
 DELETE FROM perp_klines;
 DELETE FROM funding_rates;

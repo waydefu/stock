@@ -42,33 +42,36 @@
     "MATICUSDT": {
       "status": "MIGRATED",
       "migrated_to": "POLUSDT",
-      "effective_month": "2024-09",
-      "note": "Migrated from MATICUSDT to POLUSDT in 2024-09"
+      "migrated_at_iso": "2024-09-10T03:00:00.000Z",
+      "effective_month": "2024-10",
+      "note": "Traded through 2024-09-10; migrated from MATICUSDT to POLUSDT (effective for 2024-10 monthly rebalance)"
     },
     "POLUSDT": {
       "status": "ACTIVE",
       "alias_of": "MATICUSDT",
       "migrated_from": "MATICUSDT",
-      "effective_month": "2024-09",
-      "note": "Token migration successor of MATICUSDT in 2024-09"
+      "effective_month": "2024-10",
+      "note": "Token migration successor of MATICUSDT launched 2024-09-13 (eligible from 2024-10 with predecessor continuity)"
     },
     "FTMUSDT": {
       "status": "MIGRATED",
       "migrated_to": "SUSDT",
-      "effective_month": "2025-01",
-      "note": "Spot migrated from FTMUSDT to SUSDT in 2025-01"
+      "migrated_at_iso": "2025-01-13T03:00:00.000Z",
+      "effective_month": "2025-02",
+      "note": "Spot traded through 2025-01-13; migrated from FTMUSDT to SUSDT (effective for 2025-02 monthly rebalance)"
     },
     "SUSDT": {
       "status": "ACTIVE",
       "alias_of": "FTMUSDT",
       "migrated_from": "FTMUSDT",
-      "effective_month": "2025-01",
-      "note": "Token migration successor of FTMUSDT in 2025-01"
+      "effective_month": "2025-02",
+      "note": "Token migration successor of FTMUSDT launched 2025-01-16 (eligible from 2025-02 with predecessor continuity)"
     },
     "EOSUSDT": {
       "status": "DELISTED",
-      "delisted_month": "2025-05",
-      "note": "Delisted in 2025-05"
+      "delisted_at_iso": "2025-05-26T03:00:00.000Z",
+      "delisted_month": "2025-06",
+      "note": "Traded through 2025-05-26; delisted effective for 2025-06 monthly rebalance"
     },
     "LUNAUSDT": {
       "status": "PERP_DELISTED_SPOT_RELAUNCH",

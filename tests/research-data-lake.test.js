@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {join} from "node:path";
+import {dirname,join} from "node:path";
+import {parseBoolFlag,parsePositiveIntFlag} from "../research/data-lake/cli.js";
 import {
   buildSingleEntryZip,
   extractSingleFileZip,
@@ -275,6 +276,88 @@ test("7. OI strict <= bar_close_time_ms alignment (+1ms excluded) & DuckDB SQL e
     // Missing .CHECKSUM must fail closed during ingest
     rmSync(join(rawDir,"data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip.CHECKSUM"));
     assert.throws(()=>ingestDataLake({config:CONFIG,dataDir:tmp,dbPath}),err=>err.code==="INVALID_CHECKSUM");
+
+    // Nonexistent / empty dataDir must fail closed (NO_RAW_DATA) and preserve existing lake.duckdb
+    assert.throws(
+      ()=>ingestDataLake({config:CONFIG,dataDir:join(tmp,"does-not-exist"),dbPath}),
+      err=>err.code==="NO_RAW_DATA"
+    );
+    const preserved=runDuckdbSql(dbPath,"SELECT COUNT(*)::BIGINT AS cnt FROM spot_klines;",{json:true});
+    assert.equal(preserved[0].cnt,4);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("7b. DuckDB panel blocks early-halt future price leakage and enforces LOCKED_HOLDOUT in SQL",t=>{
+  try{
+    resolveDuckdbBin();
+  }catch{
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-guard-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const t0=Date.UTC(2024,11,31,4,0,0); // 2024-12-31 04:00
+    const tEarlyClose=Date.UTC(2024,11,31,5,0,0)-1; // ETH spot halts at 05:00
+    const tFullClose=Date.UTC(2024,11,31,8,0,0)-1; // ETH perp & BTC spot close at 08:00
+    const tHoldout=Date.UTC(2025,0,1,0,0,0); // 2025-01-01 (LOCKED_HOLDOUT)
+
+    const writeArchived=(relPath,csvName,csvText)=>{
+      const z=buildSingleEntryZip(csvName,csvText);
+      const hex=createHash("sha256").update(z).digest("hex");
+      const sum=`${hex}  ${relPath.split("/").at(-1)}\n`;
+      const full=join(rawDir,relPath);
+      mkdirSync(dirname(full),{recursive:true});
+      writeFileSync(full,z);
+      writeFileSync(`${full}.CHECKSUM`,sum);
+    };
+
+    writeArchived("data/spot/monthly/klines/ETHUSDT/4h/ETHUSDT-4h-2024-12.zip","ETHUSDT-4h-2024-12.csv",
+      `${t0},1,1,1,1,10,${tEarlyClose},10,5,5,5,0\n`
+    );
+    writeArchived("data/futures/um/monthly/klines/ETHUSDT/4h/ETHUSDT-4h-2024-12.zip","ETHUSDT-4h-2024-12.csv",
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore\n"+
+      `${t0},2,9,2,9,10,${tFullClose},90,5,5,45,0\n`
+    );
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-12.zip","BTCUSDT-4h-2024-12.csv",
+      `${t0},4,4,4,4,10,${tFullClose},40,5,5,20,0\n`
+    );
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2025-01.zip","BTCUSDT-4h-2025-01.csv",
+      `${tHoldout*1000},900,900,900,900,10,${(tHoldout+INTERVAL_MS["4h"]-1)*1000+999},9000,5,5,4500,0\n`
+    );
+
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:false});
+
+    // Early-closed 05:00 ETH bar must NOT leak 08:00 perp_close=9 or btc_spot_close=4
+    const ethRows=runDuckdbSql(dbPath,
+      `SELECT event_at_ms, spot_close, perp_close, btc_spot_close, basis, alt_btc_close FROM aligned_4h_panel WHERE symbol='ETHUSDT' AND event_at_ms<=${tEarlyClose+1};`,
+      {json:true}
+    );
+    assert.equal(ethRows.length,1);
+    assert.equal(ethRows[0].spot_close,1);
+    assert.equal(ethRows[0].perp_close,null);
+    assert.equal(ethRows[0].btc_spot_close,null);
+    assert.equal(ethRows[0].basis,null);
+    assert.equal(ethRows[0].alt_btc_close,null);
+
+    // Locked holdout rows (>= 2025-01-01) must be hidden in aligned_4h_panel when locked
+    const btcLocked=runDuckdbSql(dbPath,
+      "SELECT open_time_ms, spot_close FROM aligned_4h_panel WHERE symbol='BTCUSDT' ORDER BY open_time_ms;",
+      {json:true}
+    );
+    assert.deepEqual(btcLocked.map(r=>r.spot_close),[4]);
+
+    // Explicitly unlocked ingest exposes holdout rows
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:true});
+    const btcUnlocked=runDuckdbSql(dbPath,
+      "SELECT open_time_ms, spot_close FROM aligned_4h_panel WHERE symbol='BTCUSDT' ORDER BY open_time_ms;",
+      {json:true}
+    );
+    assert.deepEqual(btcUnlocked.map(r=>r.spot_close),[4,900]);
   }finally{
     rmSync(tmp,{recursive:true,force:true});
   }
@@ -293,7 +376,7 @@ test("8. Point-in-time universe_membership anti-survivorship & mid-month migrati
     ...makeDaily("BTCUSDT","2024-01-01T00:00:00.000Z",300,200_000_000),
     ...makeDaily("MATICUSDT","2024-01-01T00:00:00.000Z",256,20_000_000), // ends 2024-09-12
     ...makeDaily("POLUSDT","2024-09-13T00:00:00.000Z",40,30_000_000), // 18 days (<20) before 2024-10-01!
-    ...makeDaily("EOSUSDT","2024-01-01T00:00:00.000Z",300,15_000_000)
+    ...makeDaily("EOSUSDT","2024-01-01T00:00:00.000Z",510,15_000_000)
   ];
 
   // Future change after 2024-09-01 must NOT alter 2024-08 or 2024-09 membership
@@ -302,7 +385,7 @@ test("8. Point-in-time universe_membership anti-survivorship & mid-month migrati
     ...makeDaily("SOLUSDT","2024-09-05T00:00:00.000Z",40,999_000_000)
   ];
 
-  const months=["2024-08","2024-09","2024-10","2025-05"];
+  const months=["2024-08","2024-09","2024-10","2025-05","2025-06"];
   const m1=computeUniverseMembership({dailyKlines:baseDaily,config:CONFIG,months});
   const m2=computeUniverseMembership({dailyKlines:alteredFutureDaily,config:CONFIG,months});
 
@@ -311,23 +394,44 @@ test("8. Point-in-time universe_membership anti-survivorship & mid-month migrati
     m2.filter(r=>r.as_of_month==="2024-08"||r.as_of_month==="2024-09")
   );
 
-  // MATICUSDT selected in 2024-08, MIGRATED in 2024-09; POLUSDT absent before 2024-09-13 launch, SELECTED in 2024-10 via predecessor continuity
+  // MATICUSDT stays SELECTED on 2024-09-01 (still trading until 2024-09-10!), then MIGRATED on 2024-10-01 while POLUSDT becomes SELECTED via predecessor continuity
   const maticAug=m1.find(r=>r.as_of_month==="2024-08"&&r.symbol==="MATICUSDT");
   const maticSep=m1.find(r=>r.as_of_month==="2024-09"&&r.symbol==="MATICUSDT");
+  const maticOct=m1.find(r=>r.as_of_month==="2024-10"&&r.symbol==="MATICUSDT");
   const polSep=m1.find(r=>r.as_of_month==="2024-09"&&r.symbol==="POLUSDT");
   const polOct=m1.find(r=>r.as_of_month==="2024-10"&&r.symbol==="POLUSDT");
   const eosMay=m1.find(r=>r.as_of_month==="2025-05"&&r.symbol==="EOSUSDT");
+  const eosJun=m1.find(r=>r.as_of_month==="2025-06"&&r.symbol==="EOSUSDT");
 
   assert.equal(maticAug.status,"SELECTED");
-  assert.equal(maticSep.status,"MIGRATED");
+  assert.equal(maticSep.status,"SELECTED");
+  assert.equal(maticOct.status,"MIGRATED");
   assert.equal(polSep,undefined);
   assert.equal(polOct.status,"SELECTED");
   assert.equal(polOct.alias_of,"MATICUSDT");
   assert.equal(polOct.trailing_30d_quote_vol_usdt,18*30_000_000+12*20_000_000);
-  assert.equal(eosMay.status,"DELISTED");
+  assert.equal(eosMay.status,"SELECTED");
+  assert.equal(eosJun.status,"DELISTED");
 });
 
-test("9. 3-way split lockfile guard rejects HOLDOUT_LOCKED and manifest SHA mismatch",()=>{
+test("9. 3-way split lockfile guard rejects HOLDOUT_LOCKED, OUT_OF_RANGE, CLI false flag, and manifest mismatch",()=>{
+  // CLI boolean & positive-int flag parsing
+  assert.equal(parseBoolFlag("false","unlock-holdout"),false);
+  assert.equal(parseBoolFlag("0","unlock-holdout"),false);
+  assert.equal(parseBoolFlag("true","unlock-holdout"),true);
+  assert.throws(()=>parseBoolFlag("maybe","unlock-holdout"),/INVALID_ARG/);
+  assert.throws(()=>parsePositiveIntFlag("oops","concurrency",6),/INVALID_ARG/);
+  assert.throws(()=>parsePositiveIntFlag("0","concurrency",6),/INVALID_ARG/);
+
+  // Out-of-range dates before TRAIN start or at/after LOCKED_HOLDOUT exclusive end rejected
+  assert.throws(
+    ()=>verifySplitGuard({splitsLock:SPLITS_LOCK,queryEndMs:Date.parse("2000-01-01T00:00:00.000Z")}),
+    err=>err.code==="OUT_OF_RANGE"
+  );
+  assert.throws(
+    ()=>verifySplitGuard({splitsLock:SPLITS_LOCK,queryEndMs:Date.parse("2026-12-01T00:00:00.000Z"),unlockHoldout:true}),
+    err=>err.code==="OUT_OF_RANGE"
+  );
   // VALIDATION allowed
   const valRes=verifySplitGuard({
     splitsLock:SPLITS_LOCK,
@@ -442,6 +546,51 @@ test("11. fetchDataLake includes 2021-10..2021-12 warmup ONLY for spot 1d when s
     assert.ok(!paths.some(p=>p.startsWith("spot_klines:4h:2021-")));
     assert.ok(!paths.some(p=>p.startsWith("perp_klines:1d:2021-")));
     assert.equal(requested.length,8);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("12. Incremental fetch merges manifest.json, rejects bad concurrency, and ingest rejects unlisted zips",async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-manifest-merge-"));
+  try{
+    const makeZip=(name,row)=>{
+      const z=buildSingleEntryZip(name,row);
+      const hex=createHash("sha256").update(z).digest("hex");
+      return {z,sum:`${hex}  ${name.replace(".csv",".zip")}\n`};
+    };
+    const r1=makeZip("BTCUSDT-4h-2024-01.csv",`${Date.UTC(2024,0,1,0,0,0)},100,105,99,104,10,${Date.UTC(2024,0,1,4,0,0)-1},1020,50,5,510,0\n`);
+    const r2=makeZip("BTCUSDT-4h-2024-02.csv",`${Date.UTC(2024,1,1,0,0,0)},104,108,103,107,10,${Date.UTC(2024,1,1,4,0,0)-1},1050,50,5,525,0\n`);
+    const mockFetch=async url=>{
+      const target=url.includes("2024-01")?r1:(url.includes("2024-02")?r2:null);
+      if(!target||!url.includes("/spot/"))return new Response("Not Found",{status:404});
+      return new Response(url.endsWith(".CHECKSUM")?target.sum:target.z,{status:200});
+    };
+
+    // Invalid concurrency (NaN / 0) rejected
+    await assert.rejects(
+      ()=>fetchDataLake({config:CONFIG,dataDir:tmp,symbols:["BTCUSDT"],intervals:["4h"],fromMonth:"2024-01",toMonth:"2024-01",skipMetrics:true,concurrency:Number.NaN,fetchImpl:mockFetch}),
+      err=>err.code==="INVALID_ARG"
+    );
+
+    // Fetch 2024-01, then incrementally fetch 2024-02 -> manifest MUST retain BOTH verified artifacts
+    await fetchDataLake({config:CONFIG,dataDir:tmp,symbols:["BTCUSDT"],intervals:["4h"],fromMonth:"2024-01",toMonth:"2024-01",skipMetrics:true,fetchImpl:mockFetch});
+    const res2=await fetchDataLake({config:CONFIG,dataDir:tmp,symbols:["BTCUSDT"],intervals:["4h"],fromMonth:"2024-02",toMonth:"2024-02",skipMetrics:true,fetchImpl:mockFetch});
+    const verifiedPaths=res2.manifest.artifacts.filter(a=>a.status==="VERIFIED").map(a=>a.rel_path);
+    assert.deepEqual(verifiedPaths,[
+      "data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip",
+      "data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-02.zip"
+    ]);
+
+    // Dropping an unlisted zip into rawDir must fail ingestDataLake with MANIFEST_MISMATCH
+    const rogue=join(tmp,"raw/data/spot/monthly/klines/ETHUSDT/4h/ETHUSDT-4h-2024-01.zip");
+    mkdirSync(dirname(rogue),{recursive:true});
+    writeFileSync(rogue,r1.z);
+    writeFileSync(`${rogue}.CHECKSUM`,r1.sum);
+    assert.throws(
+      ()=>ingestDataLake({config:CONFIG,dataDir:tmp,dbPath:join(tmp,"lake.duckdb"),splitsLock:SPLITS_LOCK}),
+      err=>err.code==="MANIFEST_MISMATCH"
+    );
   }finally{
     rmSync(tmp,{recursive:true,force:true});
   }
