@@ -16,6 +16,7 @@
 
 - 2026-11-30：#91 的 fdaa456 同提交 Quality、Browser E2E、Dependency Review、CodeQL、Native packages 已全數通過，維護者授權後已 squash merge 為 `4007e16`；#64 真實數據驗收仍 HOLD。#92 同步主線以保留兩邊契約與風險文件。
 - M1 #64 第二批候選（2026-11-29）：公開 REST 歷史已閉合 K 線、官方 exchangeInfo 版本化交易規則、有限唯讀 WS aggTrade 樣本；具明確資料品質、拒絕、固定來源、反例測試與手動 smoke 入口。尚未接 UI、執行或持久化；獨立實際 `/api/v3/time` 三次 HTTP 200、RTT 6.7–8.0 秒，時鐘閘門拒絕 `CLOCK_UNCERTAIN`，history/rules/stream smoke 均同理由 exit 1；公開 WSS 握手及 exchangeInfo 原始 schema 可達性已有獨立檢查，但不是可用行情證據。真實端點完整驗收尚未通過，維持 #64 open。其餘里程碑不晉升。
+- 雙軌研究沙盒與原生 CI 解耦（#106，ADR 0007，維護者於 2026-12-17 核准）：建立 `research/` 離線研究沙盒邊界（DuckDB／SQL 整理 + 純 Node.js 24 ESM 策略訊號模組與 Golden Parity Gate、PAPER 模式受憲章約束的確定性 Challenger／Champion 自動晉升方向）、`tests/research-sandbox.test.js` 紅線測試、`check:syntax` 與 CodeQL 納管 `research`（略過 `research/data`），並於 `.github/workflows/native.yml` 加入前端/Tauri/打包路徑過濾（保留 `workflow_dispatch:`）；既有超前草擬之 PR #93／#95 已結案關閉，改以本雙軌憲章落地。
 
 ## Scope
 前端離線單次固定情境示範；僅現貨多頭意圖風控模型。後端提供手動公開 REST/有限 WS CLI（公用時間端點可連線但 clock gate 未過）、官方宏觀事件 feed CLI（一次性實讀 smoke 已成功）。無持續服務、實際撮合、持久帳本、私有交易 API、合約或槓桿、實盤。

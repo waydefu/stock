@@ -2,8 +2,36 @@ name: Native packages
 on:
   pull_request:
     branches: [main]
+    paths:
+      - index.html
+      - css/**
+      - js/**
+      - assets/**
+      - src-tauri/**
+      - package.json
+      - package-lock.json
+      - scripts/stage-web.js
+      - scripts/check-packaging.js
+      - scripts/check-native-lock.js
+      - scripts/apply-android-overlay.js
+      - scripts/hash-artifacts.js
+      - .github/workflows/native.yml
   push:
     branches: [main]
+    paths:
+      - index.html
+      - css/**
+      - js/**
+      - assets/**
+      - src-tauri/**
+      - package.json
+      - package-lock.json
+      - scripts/stage-web.js
+      - scripts/check-packaging.js
+      - scripts/check-native-lock.js
+      - scripts/apply-android-overlay.js
+      - scripts/hash-artifacts.js
+      - .github/workflows/native.yml
   workflow_dispatch:
 
 permissions:
