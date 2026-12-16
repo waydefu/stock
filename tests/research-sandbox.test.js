@@ -2,25 +2,30 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {existsSync,readdirSync,readFileSync} from "node:fs";
 import {join} from "node:path";
+import {inspect} from "node:util";
 import {WEB_ASSETS} from "../scripts/stage-web.js";
 
-const FORBIDDEN_PATTERNS=[
+const COMMON_FORBIDDEN_PATTERNS=[
   {pattern:/archive[/\\]stock-v1/,reason:"Forbidden reference to archive/stock-v1"},
+  {pattern:/\/api\/v3\/order|\/fapi\/v1\/order|\/sapi\//,reason:"Forbidden live order/account API endpoint"},
+  {pattern:/X-MBX-APIKEY/i,reason:"Forbidden secret-like API key header"},
+  {pattern:/\b(?:os\.environ|getenv\s*\()/,reason:"Forbidden environment secret access"}
+];
+
+const JS_FORBIDDEN_PATTERNS=[
   {pattern:/\bprocess\s*\??\.\s*env\b/,reason:"Forbidden environment secret access"},
   {pattern:/\bprocess\s*(?:\??\.)?\[\s*["'`]env["'`]\s*\]/,reason:"Forbidden environment secret access"},
   {pattern:/\{[^}]*\benv\b[^}]*\}\s*=\s*process\b/,reason:"Forbidden environment secret access"},
-  {pattern:/["'`](?:node:)?process["'`]/,reason:"Forbidden environment secret access (node:process import)"},
   {pattern:/\b(?:globalThis|window|self)\s*(?:\??\.\s*process|(?:\??\.)?\[\s*["'`]process["'`]\s*\])/,reason:"Forbidden environment secret access"},
   {pattern:/\bReflect\.get\s*\(\s*(?:process|globalThis)\b/,reason:"Forbidden environment secret access"},
-  {pattern:/\b(?:os\.environ|getenv\s*\()/,reason:"Forbidden environment secret access"},
-  {pattern:/\b(?:eval\s*\(|new\s+Function\b)/,reason:"Forbidden dynamic code execution"},
-  {pattern:/\/api\/v3\/order|\/fapi\/v1\/order|\/sapi\//,reason:"Forbidden live order/account API endpoint"},
-  {pattern:/X-MBX-APIKEY/i,reason:"Forbidden secret-like API key header"}
+  {pattern:/\b(?:eval\s*\(|new\s+Function\b)/,reason:"Forbidden dynamic code execution"}
 ];
 
 const JS_EXT=/\.[cm]?js$/;
+const JS_TS_EXT=/\.(?:[cm]?js|ts)$/;
 const RESEARCH_SOURCE_EXT=/\.(?:[cm]?js|sql|py|sh|ts|json)$/;
 const RESEARCH_SPECIFIER_RE=/(?:^|\/)research(?:\/|$)/;
+const PROCESS_SPECIFIER_RE=/^(?:node:)?process$/;
 
 function stripJsComments(source){
   return source.replace(
@@ -47,35 +52,53 @@ function tokenizeJs(source){
   return tokens;
 }
 
-export function validateResearchSource(path,source){
-  const checked=JS_EXT.test(path)?stripJsComments(source):source;
-  for(const {pattern,reason} of FORBIDDEN_PATTERNS){
-    assert.doesNotMatch(checked,pattern,`${reason}: ${path}`);
-  }
-}
-
-export function assertNoResearchImport(path,source){
+function listJsModuleSpecifiers(source){
   const tokens=tokenizeJs(source);
+  const specifiers=[];
   for(let i=0;i<tokens.length;i++){
     const tok=tokens[i];
     if(tok.type!=="ident")continue;
     if((tok.value==="import"||tok.value==="from")&&tokens[i+1]?.type==="string"){
-      assert.doesNotMatch(
-        tokens[i+1].value,
-        RESEARCH_SPECIFIER_RE,
-        `Production file must not import research/: ${path}`
-      );
+      specifiers.push(tokens[i+1].value);
     }else if(
       (tok.value==="import"||tok.value==="require")&&
       tokens[i+1]?.type==="punct"&&
       tokens[i+1].value==="("&&
       tokens[i+2]?.type==="string"
     ){
-      assert.doesNotMatch(
-        tokens[i+2].value,
-        RESEARCH_SPECIFIER_RE,
-        `Production file must not import research/: ${path}`
-      );
+      specifiers.push(tokens[i+2].value);
+    }
+  }
+  return specifiers;
+}
+
+function failRedacted(reason,path){
+  // Never echo raw source content in AssertionError.actual so CI logs cannot leak rejected lines.
+  throw new Error(`${reason}: ${path}`);
+}
+
+export function validateResearchSource(path,source){
+  const isJs=JS_TS_EXT.test(path);
+  const checked=isJs?stripJsComments(source):source;
+  for(const {pattern,reason} of COMMON_FORBIDDEN_PATTERNS){
+    if(pattern.test(checked))failRedacted(reason,path);
+  }
+  if(isJs){
+    for(const {pattern,reason} of JS_FORBIDDEN_PATTERNS){
+      if(pattern.test(checked))failRedacted(reason,path);
+    }
+    for(const spec of listJsModuleSpecifiers(source)){
+      if(PROCESS_SPECIFIER_RE.test(spec)){
+        failRedacted("Forbidden environment secret access (node:process import)",path);
+      }
+    }
+  }
+}
+
+export function assertNoResearchImport(path,source){
+  for(const spec of listJsModuleSpecifiers(source)){
+    if(RESEARCH_SPECIFIER_RE.test(spec)){
+      failRedacted("Production file must not import research/",path);
     }
   }
 }
@@ -108,7 +131,7 @@ test("research/ is excluded from WEB_ASSETS and never imported by js/ or server/
   }
 });
 
-test("assertNoResearchImport rejects real imports (incl. commented) without false positives on strings",()=>{
+test("assertNoResearchImport rejects real imports (incl. commented) without false positives or source echo",()=>{
   const badImports=[
     'import "../research/init.js";',
     'import /* comment */ "../research/init.mjs";',
@@ -120,9 +143,16 @@ test("assertNoResearchImport rejects real imports (incl. commented) without fals
     'require(/* comment */ "../research/baz.cjs")'
   ];
   for(const snippet of badImports){
-    assert.throws(()=>assertNoResearchImport("js/bad.js",snippet),`Expected failure for: ${snippet}`);
+    const full=`// UNRELATED_SENTINEL_91A\n${snippet}`;
+    assert.throws(
+      ()=>assertNoResearchImport("js/bad.js",full),
+      err=>{
+        assert.match(err.message,/Production file must not import research\/: js\/bad\.js/);
+        assert.ok(!inspect(err).includes("UNRELATED_SENTINEL_91A"),"Error must not echo source content");
+        return true;
+      }
+    );
   }
-  // Ordinary prose string literals must NOT trigger false positives
   assertNoResearchImport("server/ok.js",'const note = "Read the examples from \'../research/fixtures.mjs\' offline";');
   assertNoResearchImport("server/ok.js",'import { x } from "./contract.js"; // from "../research/doc.js"');
 });
@@ -134,13 +164,15 @@ test("all existing research source/SQL/config files (excluding research/data/) p
   }
 });
 
-test("research redline validator rejects forbidden patterns in JS, node:process, and SQL",()=>{
+test("research redline validator rejects forbidden patterns without echoing source and allows benign SQL/JS",()=>{
   const badSnippets=[
     ["research/bad.js","const k = process.env.BINANCE_API_KEY;"],
     ["research/bad.js","const k = process['env'].SECRET;"],
     ["research/bad.js","const { env } = process; console.log(env.LANG);"],
     ["research/locale.mjs",'import { env } from "node:process"; console.log(env.LANG);'],
+    ["research/locale.mjs",'import { env } from /* c */ "node:process";'],
     ["research/locale.mjs",'import proc from "process"; console.log(proc);'],
+    ["research/locale.mjs",'const p = require("node:process");'],
     ["research/bad.js","const p = globalThis.process;"],
     ["research/bad.js","Reflect.get(process, 'env');"],
     ["research/bad.js","fetch('/api/v3/order', { method: 'POST' });"],
@@ -155,11 +187,21 @@ test("research redline validator rejects forbidden patterns in JS, node:process,
     ["research/bad.py","import os; k = os.environ['SECRET']"]
   ];
   for(const [path,snippet] of badSnippets){
-    assert.throws(()=>validateResearchSource(path,snippet),`Expected failure for: ${path} -> ${snippet}`);
+    const wrapped=`-- PUBLIC_REVIEW_SENTINEL_392C\n${snippet}`;
+    assert.throws(
+      ()=>validateResearchSource(path,wrapped),
+      err=>{
+        assert.ok(err.message.endsWith(`: ${path}`),err.message);
+        assert.ok(!inspect(err).includes("PUBLIC_REVIEW_SENTINEL_392C"),"Error must not echo rejected source content");
+        return true;
+      },
+      `Expected failure for: ${path} -> ${snippet}`
+    );
   }
-  // Allowed DuckDB SQL reading research/data/ and CLI process.argv pass cleanly
+  // Benign DuckDB SQL (including column alias "process") and benign JS string/CLI usage pass cleanly
+  validateResearchSource("research/timings.sql","SELECT 'feature_calculation' AS \"process\", 120 AS elapsed_ms;");
   validateResearchSource("research/ok.sql","SELECT * FROM read_csv('research/data/sample.csv');");
-  validateResearchSource("research/cli.js","const args = process.argv.slice(2); process.exitCode = 0;");
+  validateResearchSource("research/cli.js",'const stage = "process"; const args = process.argv.slice(2); process.exitCode = 0;');
   assert.ok(RESEARCH_SOURCE_EXT.test("query.sql"));
   assert.ok(!RESEARCH_SOURCE_EXT.test("README.md"));
 });
