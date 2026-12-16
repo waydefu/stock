@@ -2,8 +2,18 @@ name: Native packages
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - research/**
+      - docs/**
+      - skills/**
+      - tests/research-*.test.js
   push:
     branches: [main]
+    paths-ignore:
+      - research/**
+      - docs/**
+      - skills/**
+      - tests/research-*.test.js
   workflow_dispatch:
 
 permissions:
