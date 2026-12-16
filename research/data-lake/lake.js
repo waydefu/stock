@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {execFileSync} from "node:child_process";
-import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {
   detectKlineSequenceAnomalies,
@@ -484,7 +484,12 @@ JOIN LATERAL (
   LIMIT 1
 ) r ON TRUE;
 `;
-    runDuckdbSql(dbPath,loadSql,{duckdbBin});
+    const tmpDbPath=`${dbPath}.tmp`;
+    rmSync(tmpDbPath,{force:true});
+    rmSync(`${tmpDbPath}.wal`,{force:true});
+    runDuckdbSql(tmpDbPath,loadSql,{duckdbBin});
+    rmSync(`${dbPath}.wal`,{force:true});
+    renameSync(tmpDbPath,dbPath);
   }finally{
     rmSync(tmpDir,{recursive:true,force:true});
   }
