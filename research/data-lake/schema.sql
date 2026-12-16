@@ -83,11 +83,14 @@ CREATE TABLE IF NOT EXISTS oi_metrics (
 CREATE TABLE IF NOT EXISTS universe_membership (
   as_of_month VARCHAR NOT NULL,
   symbol VARCHAR NOT NULL,
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms BIGINT NOT NULL,
+  asset_id VARCHAR NOT NULL,
   trailing_30d_quote_vol_usdt DOUBLE NOT NULL,
   listed_at_ms BIGINT NOT NULL,
   status VARCHAR NOT NULL,
   alias_of VARCHAR,
-  PRIMARY KEY (as_of_month, symbol)
+  PRIMARY KEY (as_of_month, symbol, effective_from_ms)
 );
 
 CREATE TABLE IF NOT EXISTS ingest_anomalies (
@@ -117,7 +120,7 @@ bars AS (
     '4h' AS interval,
     COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
     COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms,
-    COALESCE(s.close_time_ms, p.close_time_ms) + 1 AS event_at_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) AS event_at_ms,
     s.open AS spot_open,
     s.high AS spot_high,
     s.low AS spot_low,
@@ -175,9 +178,16 @@ SELECT
     WHEN b.spot_close IS NOT NULL AND btc.close IS NOT NULL AND btc.close > 0
       THEN b.spot_close / btc.close
     ELSE NULL
-  END AS alt_btc_close
+  END AS alt_btc_close,
+  COALESCE(u.asset_id, b.symbol) AS asset_id,
+  u.status AS universe_status,
+  u.listed_at_ms AS listed_at_ms
 FROM bars b
 CROSS JOIN meta m
+LEFT JOIN universe_membership u
+  ON u.symbol = b.symbol
+ AND b.open_time_ms >= u.effective_from_ms
+ AND b.open_time_ms < u.effective_to_ms
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -196,7 +206,19 @@ LEFT JOIN LATERAL (
 ) fund ON TRUE
 LEFT JOIN LATERAL (
   SELECT
-    CASE WHEN COUNT(*) > 0 THEN SUM(f2.last_funding_rate) ELSE NULL END AS funding_settled_in_bar
+    CASE
+      WHEN COUNT(*) > 0
+       AND NOT EXISTS (
+         SELECT 1
+         FROM ingest_anomalies a
+         WHERE a.code = 'FUNDING_GAP'
+           AND a.symbol = b.symbol
+           AND a.event_time_ms >= b.open_time_ms
+           AND a.event_time_ms <= b.close_time_ms
+       )
+      THEN SUM(f2.last_funding_rate)
+      ELSE NULL
+    END AS funding_settled_in_bar
   FROM funding_rates f2
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms >= b.open_time_ms
@@ -238,7 +260,7 @@ bars AS (
     '1d' AS interval,
     COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
     COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms,
-    COALESCE(s.close_time_ms, p.close_time_ms) + 1 AS event_at_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) AS event_at_ms,
     s.open AS spot_open,
     s.high AS spot_high,
     s.low AS spot_low,
@@ -296,9 +318,16 @@ SELECT
     WHEN b.spot_close IS NOT NULL AND btc.close IS NOT NULL AND btc.close > 0
       THEN b.spot_close / btc.close
     ELSE NULL
-  END AS alt_btc_close
+  END AS alt_btc_close,
+  COALESCE(u.asset_id, b.symbol) AS asset_id,
+  u.status AS universe_status,
+  u.listed_at_ms AS listed_at_ms
 FROM bars b
 CROSS JOIN meta m
+LEFT JOIN universe_membership u
+  ON u.symbol = b.symbol
+ AND b.open_time_ms >= u.effective_from_ms
+ AND b.open_time_ms < u.effective_to_ms
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -317,7 +346,20 @@ LEFT JOIN LATERAL (
 ) fund ON TRUE
 LEFT JOIN LATERAL (
   SELECT
-    CASE WHEN COUNT(*) > 0 THEN SUM(f2.last_funding_rate) ELSE NULL END AS funding_settled_in_bar
+    CASE
+      WHEN COUNT(*) > 0
+       AND SUM(f2.funding_interval_hours) * 3600000 >= (b.close_time_ms - b.open_time_ms + 1)
+       AND NOT EXISTS (
+         SELECT 1
+         FROM ingest_anomalies a
+         WHERE a.code = 'FUNDING_GAP'
+           AND a.symbol = b.symbol
+           AND a.event_time_ms >= b.open_time_ms
+           AND a.event_time_ms <= b.close_time_ms
+       )
+      THEN SUM(f2.last_funding_rate)
+      ELSE NULL
+    END AS funding_settled_in_bar
   FROM funding_rates f2
   WHERE f2.symbol = b.symbol
     AND f2.settlement_slot_ms >= b.open_time_ms

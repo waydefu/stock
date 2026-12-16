@@ -1,5 +1,5 @@
 import {createHash} from "node:crypto";
-import {existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
+import {appendFileSync,existsSync,mkdirSync,readFileSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {dirname,join,resolve} from "node:path";
 import {verifyChecksum} from "./zip.js";
 
@@ -188,7 +188,39 @@ async function runPool(items,concurrency,worker,onResult=null){
   return results;
 }
 
-async function fetchOneArtifact(spec,{rawDir,fetchImpl,timeoutMs=30000}){
+export async function discoverSpotUsdtSymbols({
+  config,
+  s3Origin="https://s3-ap-northeast-1.amazonaws.com/data.binance.vision",
+  fetchImpl=globalThis.fetch,
+  timeoutMs=30000
+}){
+  assertAllowedOriginUrl(s3Origin,config.allowed_origins);
+  const excluded=new Set(config.excluded_symbols||[]);
+  const base=s3Origin.replace(/\/+$/,"");
+  const syms=[];
+  let token="";
+  let pages=0;
+  do{
+    const url=`${base}?list-type=2&delimiter=/&prefix=data/spot/monthly/klines/${token?`&continuation-token=${encodeURIComponent(token)}`:""}`;
+    const res=await fetchImpl(url,{redirect:"error",signal:AbortSignal.timeout(timeoutMs)});
+    if(!res.ok){
+      throw codedError("HTTP_ERROR",`Failed S3 symbol discovery (${res.status}) at ${base}`);
+    }
+    const xml=await res.text();
+    pages+=1;
+    for(const m of xml.matchAll(/<Prefix>data\/spot\/monthly\/klines\/([A-Z0-9]+)\/<\/Prefix>/g)){
+      const s=m[1];
+      if(!SYMBOL_RE.test(s))continue;
+      if(excluded.has(s)||/(?:UP|DOWN|BULL|BEAR)USDT$/.test(s))continue;
+      syms.push(s);
+    }
+    const next=xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
+    token=next?next[1]:"";
+  }while(token&&pages<50);
+  return [...new Set(syms)].sort();
+}
+
+async function fetchOneArtifact(spec,{rawDir,journalPath=null,fetchImpl,timeoutMs=30000}){
   const zipPath=safeJoinRaw(rawDir,spec.relPath);
   const checksumPath=safeJoinRaw(rawDir,spec.checksumRelPath);
 
@@ -263,6 +295,20 @@ async function fetchOneArtifact(spec,{rawDir,fetchImpl,timeoutMs=30000}){
     throw err;
   }
 
+  const record={
+    dataset:spec.dataset,
+    symbol:spec.symbol,
+    interval:spec.interval,
+    period:spec.period,
+    status:"VERIFIED",
+    sha256,
+    bytes:zipBuffer.length,
+    rel_path:spec.relPath
+  };
+  if(journalPath){
+    appendFileSync(journalPath,JSON.stringify(record)+"\n","utf8");
+  }
+
   return {
     ...spec,
     status:"VERIFIED",
@@ -290,14 +336,15 @@ export async function fetchDataLake({
   fetchImpl=globalThis.fetch
 }){
   assertAllowedOriginUrl(baseOrigin,config.allowed_origins);
-  const validSymbols=symbols.map(validateSymbol);
+  const validSymbols=[...new Set(symbols.map(validateSymbol))];
+  const validIntervals=[...new Set(intervals)];
   const months=enumerateMonths(fromMonth,toMonth);
   const rawDir=join(dataDir,"raw");
   mkdirSync(rawDir,{recursive:true});
 
   const specs=[];
   const warmupStart=config.date_window?.warmup_start_month??null;
-  if(warmupStart&&fromMonth===config.date_window?.start_month&&warmupStart<fromMonth&&intervals.includes("1d")){
+  if(warmupStart&&fromMonth===config.date_window?.start_month&&warmupStart<fromMonth&&validIntervals.includes("1d")){
     const allWarmup=enumerateMonths(warmupStart,fromMonth).filter(m=>m<fromMonth);
     for(const symbol of validSymbols){
       for(const month of allWarmup){
@@ -313,7 +360,7 @@ export async function fetchDataLake({
     }
   }
   for(const symbol of validSymbols){
-    for(const interval of intervals){
+    for(const interval of validIntervals){
       for(const month of months){
         specs.push(buildVisionArtifactSpec({
           dataset:"spot_klines",
@@ -345,7 +392,7 @@ export async function fetchDataLake({
   }
 
   if(!skipMetrics){
-    const mSymbols=(metricsSymbols.length>0?metricsSymbols:validSymbols).map(validateSymbol);
+    const mSymbols=[...new Set((metricsSymbols.length>0?metricsSymbols:validSymbols).map(validateSymbol))];
     const defaultStart=`${fromMonth}-01`;
     const [ey,em]=toMonth.split("-").map(Number);
     const lastDay=new Date(Date.UTC(ey,em,0)).toISOString().slice(0,10);
@@ -367,7 +414,8 @@ export async function fetchDataLake({
   }
 
   const manifestPath=join(dataDir,"manifest.json");
-  const flushManifest=(completedEntries)=>{
+  const journalPath=join(dataDir,".manifest.journal.ndjson");
+  const flushManifest=(completedEntries,{clearJournal=false}={})=>{
     const mergedByPath=new Map();
 
     if(existsSync(manifestPath)){
@@ -386,6 +434,28 @@ export async function fetchDataLake({
         }
       }catch{
         // Overwrite corrupted prior manifest with freshly verified set
+      }
+    }
+
+    if(existsSync(journalPath)){
+      try{
+        const lines=readFileSync(journalPath,"utf8").split(/\r?\n/).filter(Boolean);
+        for(const line of lines){
+          try{
+            const item=JSON.parse(line);
+            if(item&&typeof item.rel_path==="string"&&item.status==="VERIFIED"){
+              const jZip=safeJoinRaw(rawDir,item.rel_path);
+              const jSum=`${jZip}.CHECKSUM`;
+              if(existsSync(jZip)&&existsSync(jSum)){
+                mergedByPath.set(item.rel_path,item);
+              }
+            }
+          }catch{
+            // Ignore partially written trailing journal line from hard crash
+          }
+        }
+      }catch{
+        // Ignore unreadable journal
       }
     }
 
@@ -436,6 +506,9 @@ export async function fetchDataLake({
       rmSync(tmpManifest,{force:true});
       throw err;
     }
+    if(clearJournal){
+      rmSync(journalPath,{force:true});
+    }
     const manifestSha256=createHash("sha256").update(manifestJson).digest("hex");
     return {manifestPath,manifestSha256,manifest,runStats};
   };
@@ -446,15 +519,15 @@ export async function fetchDataLake({
     entries=await runPool(
       specs,
       concurrency,
-      spec=>fetchOneArtifact(spec,{rawDir,fetchImpl}),
+      spec=>fetchOneArtifact(spec,{rawDir,journalPath,fetchImpl}),
       res=>{completedEntries.push(res);}
     );
   }catch(err){
     if(completedEntries.some(e=>e.status==="VERIFIED")){
-      flushManifest(completedEntries);
+      flushManifest(completedEntries,{clearJournal:true});
     }
     throw err;
   }
 
-  return flushManifest(entries);
+  return flushManifest(entries,{clearJournal:true});
 }

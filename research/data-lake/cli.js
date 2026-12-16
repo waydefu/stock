@@ -1,7 +1,7 @@
 import {readFileSync,writeFileSync} from "node:fs";
 import {join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
-import {fetchDataLake} from "./fetch.js";
+import {discoverSpotUsdtSymbols,fetchDataLake} from "./fetch.js";
 import {generateQualityReport,ingestDataLake,verifySplitGuard} from "./lake.js";
 
 const HERE=fileURLToPath(new URL(".",import.meta.url));
@@ -59,6 +59,49 @@ export function parsePositiveIntFlag(value,flagName,defaultValue){
   return n;
 }
 
+export function parseStrictIsoTimestamp(value){
+  const s=String(value??"").trim();
+  const m=s.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2})))?$/
+  );
+  if(!m){
+    throw new Error(`INVALID_DATE: Invalid ISO timestamp: ${value}`);
+  }
+  const year=Number(m[1]);
+  const month=Number(m[2]);
+  const day=Number(m[3]);
+  const hour=m[4]!==undefined?Number(m[4]):0;
+  const min=m[5]!==undefined?Number(m[5]):0;
+  const sec=m[6]!==undefined?Number(m[6]):0;
+  const frac=m[7]!==undefined?Number(m[7].padEnd(3,"0")):0;
+  if(month<1||month>12||day<1||day>31||hour>23||min>59||sec>59){
+    throw new Error(`INVALID_DATE: Out-of-range calendar timestamp: ${value}`);
+  }
+  const checkMs=Date.UTC(year,month-1,day,hour,min,sec,frac);
+  const d=new Date(checkMs);
+  if(
+    Number.isNaN(checkMs)||
+    d.getUTCFullYear()!==year||
+    d.getUTCMonth()+1!==month||
+    d.getUTCDate()!==day||
+    d.getUTCHours()!==hour||
+    d.getUTCMinutes()!==min||
+    d.getUTCSeconds()!==sec
+  ){
+    throw new Error(`INVALID_DATE: Nonexistent calendar date: ${value}`);
+  }
+  let offsetMs=0;
+  if(m[9]){
+    const offH=Number(m[10]);
+    const offM=Number(m[11]);
+    if(offH>23||offM>59){
+      throw new Error(`INVALID_DATE: Invalid timezone offset: ${value}`);
+    }
+    offsetMs=(offH*60+offM)*60000*(m[9]==="+"?1:-1);
+  }
+  return checkMs-offsetMs;
+}
+
 function loadJson(path){
   return JSON.parse(readFileSync(path,"utf8"));
 }
@@ -72,13 +115,17 @@ async function main(){
   const dbPath=flags.db?resolve(flags.db):join(dataDir,"lake.duckdb");
 
   if(command==="fetch"){
+    const discover=parseBoolFlag(flags["discover-symbols"],"discover-symbols");
     const symbols=splitCsvFlag(flags.symbols);
     const intervals=splitCsvFlag(flags.intervals);
     const metricsSymbols=splitCsvFlag(flags["metrics-symbols"]);
+    const resolvedSymbols=symbols.length>0
+      ?symbols
+      :(discover?await discoverSpotUsdtSymbols({config}):config.symbols);
     const result=await fetchDataLake({
       config,
       dataDir,
-      symbols:symbols.length>0?symbols:config.symbols,
+      symbols:resolvedSymbols,
       intervals:intervals.length>0?intervals:config.intervals,
       fromMonth:flags.from||config.date_window.start_month,
       toMonth:flags.to||config.date_window.end_month,
@@ -116,10 +163,7 @@ async function main(){
     const manifestPath=join(dataDir,"manifest.json");
     let queryEndMs=NaN;
     if(flags["query-end"]!==undefined){
-      queryEndMs=Date.parse(String(flags["query-end"]));
-      if(!Number.isFinite(queryEndMs)){
-        throw new Error(`INVALID_DATE: Invalid --query-end timestamp: ${flags["query-end"]}`);
-      }
+      queryEndMs=parseStrictIsoTimestamp(flags["query-end"]);
     }
     const res=verifySplitGuard({
       splitsLock,

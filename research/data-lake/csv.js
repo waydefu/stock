@@ -364,32 +364,65 @@ export function parseFundingRow(line,{symbol,sourceFile=""}){
   };
 }
 
+export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
+  const anomalies=[];
+  const byCalc=new Map();
+
+  for(const row of rows){
+    const existing=byCalc.get(row.calc_time_ms);
+    if(existing){
+      const same=existing.last_funding_rate===row.last_funding_rate
+        &&existing.funding_interval_hours===row.funding_interval_hours;
+      anomalies.push({
+        dataset:"funding_rates",
+        symbol:row.symbol||symbol,
+        interval:null,
+        event_time_ms:row.calc_time_ms,
+        code:same?"DUPLICATE_FUNDING":"CONFLICTING_FUNDING",
+        detail:`${same?"Duplicate":"Conflicting"} funding calc_time_ms=${row.calc_time_ms}`,
+        source_file:row.source_file||sourceFile
+      });
+      continue;
+    }
+    byCalc.set(row.calc_time_ms,row);
+  }
+
+  const deduped=[...byCalc.values()].sort(
+    (a,b)=>a.settlement_slot_ms-b.settlement_slot_ms||a.calc_time_ms-b.calc_time_ms
+  );
+  for(let i=1;i<deduped.length;i++){
+    const prev=deduped[i-1];
+    const curr=deduped[i];
+    const stepMs=curr.funding_interval_hours*HOUR_MS;
+    const diff=curr.settlement_slot_ms-prev.settlement_slot_ms;
+    if(stepMs>0&&diff>stepMs){
+      const missingSlots=Math.round(diff/stepMs)-1;
+      anomalies.push({
+        dataset:"funding_rates",
+        symbol:curr.symbol||symbol,
+        interval:null,
+        event_time_ms:prev.settlement_slot_ms+stepMs,
+        code:"FUNDING_GAP",
+        detail:`Missing ${missingSlots} funding settlement(s) between ${prev.settlement_slot_ms} and ${curr.settlement_slot_ms} (interval=${curr.funding_interval_hours}h)`,
+        source_file:curr.source_file||sourceFile
+      });
+    }
+  }
+
+  return {rows:deduped,anomalies};
+}
+
 export function parseFundingCsv({symbol,csvText,sourceFile=""}){
   const lines=splitCsvLines(csvText);
   if(lines.length===0)return {rows:[],anomalies:[]};
   if(lines[0]!==FUNDING_HEADER){
     throw codedError("UNEXPECTED_HEADER",`Expected funding header "${FUNDING_HEADER}", found: ${lines[0]}`);
   }
-  const byCalc=new Map();
-  const anomalies=[];
+  const parsed=[];
   for(const line of lines.slice(1)){
-    const row=parseFundingRow(line,{symbol,sourceFile});
-    if(byCalc.has(row.calc_time_ms)){
-      anomalies.push({
-        dataset:"funding_rates",
-        symbol,
-        interval:null,
-        event_time_ms:row.calc_time_ms,
-        code:"DUPLICATE_FUNDING",
-        detail:`Duplicate funding calc_time_ms=${row.calc_time_ms}`,
-        source_file:sourceFile
-      });
-      continue;
-    }
-    byCalc.set(row.calc_time_ms,row);
+    parsed.push(parseFundingRow(line,{symbol,sourceFile}));
   }
-  const rows=[...byCalc.values()].sort((a,b)=>a.calc_time_ms-b.calc_time_ms);
-  return {rows,anomalies};
+  return detectFundingSequenceAnomalies(parsed,{symbol,sourceFile});
 }
 
 export function parseMetricsRow(line,{expectedSymbol=null,sourceFile=""}){
