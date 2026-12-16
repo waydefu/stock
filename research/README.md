@@ -13,4 +13,4 @@
 3. 禁止使用 `eval`、`new Function`。
 4. 禁止參照、匯入或修改 `archive/stock-v1/`。
 5. `js/` 與 `server/` 禁止匯入 `research/`；`scripts/stage-web.js` 的 `WEB_ASSETS` 與 `dist/` 永不包含 `research/`。
-6. CodeQL 掃描 `research`（略過 `research/data`），`npm run check:syntax` 檢查 `research/*.js`（略過 `research/data`）。
+6. CodeQL 掃描 `research`（略過 `research/data`），`npm run check:syntax` 檢查 `research/**/*.{js,mjs,cjs}`（略過 `research/data`）。

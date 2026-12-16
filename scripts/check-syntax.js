@@ -8,7 +8,7 @@ function walk(p){
     if(e.isDirectory()){
       if(f.replaceAll("\\","/")==="research/data")continue;
       walk(f);
-    }else if(f.endsWith(".js")){
+    }else if(/\.[cm]?js$/.test(f)){
       execFileSync(process.execPath,["--check",f],{stdio:"inherit"});
     }
   }

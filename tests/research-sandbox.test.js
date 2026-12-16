@@ -18,6 +18,14 @@ export function validateResearchSource(path,source){
   }
 }
 
+export function assertNoResearchImport(path,source){
+  assert.doesNotMatch(
+    source,
+    /(?:\bfrom\s+|\bimport\s+|\bimport\s*\(|\brequire\s*\()\s*["'][^"']*(?:^|\/)research(?:\/|["'])/,
+    `Production file must not import research/: ${path}`
+  );
+}
+
 function listJsFiles(root,{skipDirs=[]}={}){
   if(!existsSync(root))return [];
   const results=[];
@@ -28,7 +36,7 @@ function listJsFiles(root,{skipDirs=[]}={}){
       if(entry.isDirectory()){
         if(skipDirs.includes(norm))continue;
         walk(full);
-      }else if(entry.isFile()&&entry.name.endsWith(".js")){
+      }else if(entry.isFile()&&/\.[cm]?js$/.test(entry.name)){
         results.push(norm);
       }
     }
@@ -41,13 +49,19 @@ test("research/ is excluded from WEB_ASSETS and never imported by js/ or server/
   assert.ok(WEB_ASSETS.every(p=>!p.startsWith("research/")&&!p.includes("/research/")));
   for(const dir of ["js","server"]){
     for(const file of listJsFiles(dir)){
-      const source=readFileSync(file,"utf8");
-      assert.doesNotMatch(
-        source,
-        /(?:\bfrom\s+|\bimport\s*\(|\brequire\s*\()\s*["'][^"']*(?:^|\/)research(?:\/|["'])/,
-        `Production file must not import research/: ${file}`
-      );
+      assertNoResearchImport(file,readFileSync(file,"utf8"));
     }
+  }
+});
+
+test("assertNoResearchImport rejects side-effect, named, and dynamic research imports",()=>{
+  const badImports=[
+    'import "../research/init.js";',
+    'import { x } from "../research/foo.js";',
+    'import("../research/bar.js")'
+  ];
+  for(const snippet of badImports){
+    assert.throws(()=>assertNoResearchImport("js/bad.js",snippet),`Expected failure for: ${snippet}`);
   }
 });
 
@@ -93,6 +107,7 @@ test("native.yml retains workflow_dispatch and enforces frontend/native path fil
     "index.html",
     "package.json",
     "package-lock.json",
+    "scripts/module-contract.js",
     ".github/workflows/native.yml"
   ];
   for(const [name,block] of [["pull_request",prBlock],["push",pushBlock]]){

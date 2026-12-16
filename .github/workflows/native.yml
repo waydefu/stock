@@ -11,6 +11,7 @@ on:
       - package.json
       - package-lock.json
       - scripts/stage-web.js
+      - scripts/module-contract.js
       - scripts/check-packaging.js
       - scripts/check-native-lock.js
       - scripts/apply-android-overlay.js
@@ -27,6 +28,7 @@ on:
       - package.json
       - package-lock.json
       - scripts/stage-web.js
+      - scripts/module-contract.js
       - scripts/check-packaging.js
       - scripts/check-native-lock.js
       - scripts/apply-android-overlay.js
