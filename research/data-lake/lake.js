@@ -789,6 +789,7 @@ WITH all_bars AS (
     ON s.symbol = p.symbol
    AND s.interval = p.interval
    AND s.open_time_ms = p.open_time_ms
+   AND s.close_time_ms = p.close_time_ms
 )
 SELECT
   b.symbol,

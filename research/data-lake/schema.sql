@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS oi_metrics (
   sum_toptrader_long_short_ratio DOUBLE,
   count_long_short_ratio DOUBLE,
   sum_taker_long_short_vol_ratio DOUBLE,
-  PRIMARY KEY (symbol, interval, open_time_ms)
+  PRIMARY KEY (symbol, interval, open_time_ms, close_time_ms)
 );
 
 CREATE TABLE IF NOT EXISTS universe_membership (
@@ -150,6 +150,7 @@ bars AS (
   FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '4h') p
     ON s.symbol = p.symbol
    AND s.open_time_ms = p.open_time_ms
+   AND s.close_time_ms = p.close_time_ms
 )
 SELECT
   b.symbol,
@@ -204,12 +205,12 @@ FROM bars b
 CROSS JOIN meta m
 LEFT JOIN symbol_asset_epochs ae
   ON ae.symbol = b.symbol
- AND b.open_time_ms >= ae.effective_from_ms
- AND b.open_time_ms < ae.effective_to_ms
+ AND b.close_time_ms >= ae.effective_from_ms
+ AND b.close_time_ms < ae.effective_to_ms
 LEFT JOIN universe_membership u
   ON u.symbol = b.symbol
- AND b.open_time_ms >= u.effective_from_ms
- AND b.open_time_ms < u.effective_to_ms
+ AND b.close_time_ms >= u.effective_from_ms
+ AND b.close_time_ms < u.effective_to_ms
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -227,27 +228,36 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) fund ON TRUE
 LEFT JOIN LATERAL (
+  WITH in_bar AS (
+    SELECT
+      f2.settlement_slot_ms,
+      f2.funding_interval_hours,
+      f2.last_funding_rate,
+      LAG(f2.settlement_slot_ms) OVER (ORDER BY f2.settlement_slot_ms) AS prev_slot_ms
+    FROM funding_rates f2
+    WHERE f2.symbol = b.symbol
+      AND f2.settlement_slot_ms >= b.open_time_ms
+      AND f2.settlement_slot_ms <= b.close_time_ms
+      AND f2.calc_time_ms <= b.close_time_ms
+      AND f2.settlement_slot_ms < m.effective_end_ms
+      AND f2.calc_time_ms < m.effective_end_ms
+  )
   SELECT
     CASE
       WHEN COUNT(*) > 0
-       AND MIN(f2.settlement_slot_ms) - ARG_MIN(f2.funding_interval_hours, f2.settlement_slot_ms) * 3600000 < b.open_time_ms
-       AND MAX(f2.settlement_slot_ms) + ARG_MAX(f2.funding_interval_hours, f2.settlement_slot_ms) * 3600000 > b.close_time_ms
-       AND SUM(f2.funding_interval_hours) * 3600000 >= (b.close_time_ms - b.open_time_ms + 1)
-      THEN SUM(f2.last_funding_rate)
+       AND MIN(settlement_slot_ms) - ARG_MIN(funding_interval_hours, settlement_slot_ms) * 3600000 < b.open_time_ms
+       AND MAX(settlement_slot_ms) + ARG_MAX(funding_interval_hours, settlement_slot_ms) * 3600000 > b.close_time_ms
+       AND SUM(CASE WHEN prev_slot_ms IS NOT NULL AND settlement_slot_ms - prev_slot_ms > funding_interval_hours * 3600000 THEN 1 ELSE 0 END) = 0
+      THEN SUM(last_funding_rate)
       ELSE NULL
     END AS funding_settled_in_bar
-  FROM funding_rates f2
-  WHERE f2.symbol = b.symbol
-    AND f2.settlement_slot_ms >= b.open_time_ms
-    AND f2.settlement_slot_ms <= b.close_time_ms
-    AND f2.calc_time_ms <= b.close_time_ms
-    AND f2.settlement_slot_ms < m.effective_end_ms
-    AND f2.calc_time_ms < m.effective_end_ms
+  FROM in_bar
 ) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '4h'
  AND oi.open_time_ms = b.open_time_ms
+ AND oi.close_time_ms = b.close_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms
  AND oi.oi_last_create_time_ms <= b.close_time_ms
  AND oi.oi_last_create_time_ms < m.effective_end_ms
@@ -298,6 +308,7 @@ bars AS (
   FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '1d') p
     ON s.symbol = p.symbol
    AND s.open_time_ms = p.open_time_ms
+   AND s.close_time_ms = p.close_time_ms
 )
 SELECT
   b.symbol,
@@ -353,12 +364,12 @@ FROM bars b
 CROSS JOIN meta m
 LEFT JOIN symbol_asset_epochs ae
   ON ae.symbol = b.symbol
- AND b.open_time_ms >= ae.effective_from_ms
- AND b.open_time_ms < ae.effective_to_ms
+ AND b.close_time_ms >= ae.effective_from_ms
+ AND b.close_time_ms < ae.effective_to_ms
 LEFT JOIN universe_membership u
   ON u.symbol = b.symbol
- AND b.open_time_ms >= u.effective_from_ms
- AND b.open_time_ms < u.effective_to_ms
+ AND b.close_time_ms >= u.effective_from_ms
+ AND b.close_time_ms < u.effective_to_ms
 LEFT JOIN LATERAL (
   SELECT
     f.calc_time_ms AS funding_calc_time_ms,
@@ -376,35 +387,36 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) fund ON TRUE
 LEFT JOIN LATERAL (
+  WITH in_bar AS (
+    SELECT
+      f2.settlement_slot_ms,
+      f2.funding_interval_hours,
+      f2.last_funding_rate,
+      LAG(f2.settlement_slot_ms) OVER (ORDER BY f2.settlement_slot_ms) AS prev_slot_ms
+    FROM funding_rates f2
+    WHERE f2.symbol = b.symbol
+      AND f2.settlement_slot_ms >= b.open_time_ms
+      AND f2.settlement_slot_ms <= b.close_time_ms
+      AND f2.calc_time_ms <= b.close_time_ms
+      AND f2.settlement_slot_ms < m.effective_end_ms
+      AND f2.calc_time_ms < m.effective_end_ms
+  )
   SELECT
     CASE
       WHEN COUNT(*) > 0
-       AND MIN(f2.settlement_slot_ms) - ARG_MIN(f2.funding_interval_hours, f2.settlement_slot_ms) * 3600000 < b.open_time_ms
-       AND MAX(f2.settlement_slot_ms) + ARG_MAX(f2.funding_interval_hours, f2.settlement_slot_ms) * 3600000 > b.close_time_ms
-       AND SUM(f2.funding_interval_hours) * 3600000 >= (b.close_time_ms - b.open_time_ms + 1)
-       AND NOT EXISTS (
-         SELECT 1
-         FROM ingest_anomalies a
-         WHERE a.code IN ('FUNDING_GAP', 'FUNDING_INCOMPLETE_DAY')
-           AND a.symbol = b.symbol
-           AND a.event_time_ms >= b.open_time_ms
-           AND a.event_time_ms <= b.close_time_ms
-       )
-      THEN SUM(f2.last_funding_rate)
+       AND MIN(settlement_slot_ms) - ARG_MIN(funding_interval_hours, settlement_slot_ms) * 3600000 < b.open_time_ms
+       AND MAX(settlement_slot_ms) + ARG_MAX(funding_interval_hours, settlement_slot_ms) * 3600000 > b.close_time_ms
+       AND SUM(CASE WHEN prev_slot_ms IS NOT NULL AND settlement_slot_ms - prev_slot_ms > funding_interval_hours * 3600000 THEN 1 ELSE 0 END) = 0
+      THEN SUM(last_funding_rate)
       ELSE NULL
     END AS funding_settled_in_bar
-  FROM funding_rates f2
-  WHERE f2.symbol = b.symbol
-    AND f2.settlement_slot_ms >= b.open_time_ms
-    AND f2.settlement_slot_ms <= b.close_time_ms
-    AND f2.calc_time_ms <= b.close_time_ms
-    AND f2.settlement_slot_ms < m.effective_end_ms
-    AND f2.calc_time_ms < m.effective_end_ms
+  FROM in_bar
 ) fund_bar ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '1d'
  AND oi.open_time_ms = b.open_time_ms
+ AND oi.close_time_ms = b.close_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms
  AND oi.oi_last_create_time_ms <= b.close_time_ms
  AND oi.oi_last_create_time_ms < m.effective_end_ms
