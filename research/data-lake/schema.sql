@@ -10,8 +10,8 @@ CREATE TABLE IF NOT EXISTS spot_klines (
   volume DOUBLE NOT NULL,
   quote_volume DOUBLE NOT NULL,
   trade_count BIGINT NOT NULL,
-  taker_buy_volume DOUBLE NOT NULL,
-  taker_buy_quote_volume DOUBLE NOT NULL,
+  taker_buy_volume DOUBLE,
+  taker_buy_quote_volume DOUBLE,
   source_file VARCHAR NOT NULL,
   PRIMARY KEY (symbol, interval, open_time_ms)
 );
@@ -28,8 +28,8 @@ CREATE TABLE IF NOT EXISTS perp_klines (
   volume DOUBLE NOT NULL,
   quote_volume DOUBLE NOT NULL,
   trade_count BIGINT NOT NULL,
-  taker_buy_volume DOUBLE NOT NULL,
-  taker_buy_quote_volume DOUBLE NOT NULL,
+  taker_buy_volume DOUBLE,
+  taker_buy_quote_volume DOUBLE,
   source_file VARCHAR NOT NULL,
   PRIMARY KEY (symbol, interval, open_time_ms)
 );

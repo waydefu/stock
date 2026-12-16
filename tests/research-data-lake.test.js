@@ -115,9 +115,20 @@ test("4. Decimal / OHLC invariants + negative funding rate + nullable metrics",(
   const badOhlc="1704067200000,100,105,101,104,10,1704081599999,1020,50,5,510,0\n";
   assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:badOhlc}),err=>err.code==="INVALID_OHLC");
 
-  // taker_buy > total volume violated
+  // taker_buy > total volume: throws in strictTakerVolume mode, logs anomaly & nulls corrupted taker field in archive mode
   const badVol="1704067200000,100,105,99,104,10,1704081599999,1020,50,11,510,0\n";
-  assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:badVol}),err=>err.code==="INVALID_VOLUME");
+  assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:badVol,strictTakerVolume:true}),err=>err.code==="INVALID_VOLUME");
+  const archiveVol=parseKlinesCsv({kind:"spot",symbol:"ARBUSDT",interval:"4h",csvText:badVol});
+  assert.equal(archiveVol.rows[0].taker_buy_volume,null);
+  assert.equal(archiveVol.rows[0].taker_buy_quote_volume,510);
+  assert.equal(archiveVol.anomalies[0].code,"TAKER_VOLUME_EXCEEDS_TOTAL");
+
+  // Real Binance trading halt / delisting partial bar (including 2025 EOSUSDT .999000 us truncation)
+  const partialEos="1748217600000000,0.78,0.80,0.77,0.79,1000,1748228399999000,790,500,400,316,0\n";
+  const parsedPartial=parseKlinesCsv({kind:"spot",symbol:"EOSUSDT",interval:"4h",csvText:partialEos});
+  assert.equal(parsedPartial.rows.length,1);
+  assert.equal(parsedPartial.rows[0].close_time_ms,1748228399999);
+  assert.equal(parsedPartial.anomalies[0].code,"PARTIAL_BAR_HALT");
 
   // Negative funding rate allowed
   const fundingCsv="calc_time,funding_interval_hours,last_funding_rate\n1704096000003,8,-0.000125\n";

@@ -58,7 +58,7 @@ function parseStrictInt(raw,field){
   return n;
 }
 
-export function normalizeVisionTimestamp(rawOpen,rawClose,intervalMs){
+export function normalizeVisionTimestamp(rawOpen,rawClose,intervalMs,{allowPartialBar=false}={}){
   const openStr=String(rawOpen??"").trim();
   const closeStr=String(rawClose??"").trim();
   if(!/^\d+$/.test(openStr)||!/^\d+$/.test(closeStr)){
@@ -76,7 +76,8 @@ export function normalizeVisionTimestamp(rawOpen,rawClose,intervalMs){
   }else if(openStr.length===16){
     const openBig=BigInt(openStr);
     const closeBig=BigInt(closeStr);
-    if(openBig%1000n!==0n||(closeBig+1n)%1000n!==0n){
+    const closeAligned=(closeBig+1n)%1000n===0n||(closeBig%1000n===0n&&(closeBig/1000n)%1000n===999n);
+    if(openBig%1000n!==0n||!closeAligned){
       throw codedError("INVALID_TIMESTAMP",`Misaligned microsecond kline boundary: ${openStr}, ${closeStr}`);
     }
     openTimeMs=Number(openBig/1000n);
@@ -88,15 +89,23 @@ export function normalizeVisionTimestamp(rawOpen,rawClose,intervalMs){
   if(!Number.isSafeInteger(openTimeMs)||!Number.isSafeInteger(closeTimeMs)||openTimeMs<=0){
     throw codedError("INVALID_TIMESTAMP",`Out-of-range epoch ms: ${openTimeMs}, ${closeTimeMs}`);
   }
+  let isPartialBar=false;
   if(intervalMs!==undefined&&intervalMs!==null){
     if(openTimeMs%intervalMs!==0){
       throw codedError("INVALID_TIMESTAMP",`Kline open_time_ms is not aligned to ${intervalMs}ms UTC grid: ${openTimeMs}`);
     }
-    if(closeTimeMs-openTimeMs+1!==intervalMs){
-      throw codedError("INVALID_TIMESTAMP",`Kline duration mismatch: expected ${intervalMs}ms, got ${closeTimeMs-openTimeMs+1}ms`);
+    const durationMs=closeTimeMs-openTimeMs+1;
+    if(durationMs<=0||durationMs>intervalMs){
+      throw codedError("INVALID_TIMESTAMP",`Kline duration out of range: expected 1..${intervalMs}ms, got ${durationMs}ms`);
+    }
+    if(durationMs<intervalMs){
+      if(!allowPartialBar){
+        throw codedError("INVALID_TIMESTAMP",`Kline duration mismatch: expected ${intervalMs}ms, got ${durationMs}ms`);
+      }
+      isPartialBar=true;
     }
   }
-  return {openTimeMs,closeTimeMs};
+  return allowPartialBar?{openTimeMs,closeTimeMs,isPartialBar}:{openTimeMs,closeTimeMs};
 }
 
 export function parseUtcDateTime(raw){
@@ -135,12 +144,12 @@ function splitCsvLines(csvText){
     .filter(l=>l.length>0);
 }
 
-function parseKlineRow(line,{symbol,interval,intervalMs,sourceFile}){
+function parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume=false}){
   const cols=line.split(",");
   if(cols.length!==12){
     throw codedError("INVALID_CSV",`Expected 12 kline columns, got ${cols.length}`);
   }
-  const {openTimeMs,closeTimeMs}=normalizeVisionTimestamp(cols[0],cols[6],intervalMs);
+  const {openTimeMs,closeTimeMs,isPartialBar}=normalizeVisionTimestamp(cols[0],cols[6],intervalMs,{allowPartialBar:true});
   const open=parseUnsignedDecimal(cols[1],"open");
   const high=parseUnsignedDecimal(cols[2],"high");
   const low=parseUnsignedDecimal(cols[3],"low");
@@ -148,8 +157,8 @@ function parseKlineRow(line,{symbol,interval,intervalMs,sourceFile}){
   const volume=parseUnsignedDecimal(cols[5],"volume");
   const quoteVolume=parseUnsignedDecimal(cols[7],"quote_volume");
   const tradeCount=parseStrictInt(cols[8],"count");
-  const takerBuyVolume=parseUnsignedDecimal(cols[9],"taker_buy_volume");
-  const takerBuyQuoteVolume=parseUnsignedDecimal(cols[10],"taker_buy_quote_volume");
+  let takerBuyVolume=parseUnsignedDecimal(cols[9],"taker_buy_volume");
+  let takerBuyQuoteVolume=parseUnsignedDecimal(cols[10],"taker_buy_quote_volume");
 
   if(open<=0||high<=0||low<=0||close<=0){
     throw codedError("INVALID_OHLC",`OHLC prices must be positive: ${line}`);
@@ -157,25 +166,54 @@ function parseKlineRow(line,{symbol,interval,intervalMs,sourceFile}){
   if(low>open||open>high||low>close||close>high||low>high){
     throw codedError("INVALID_OHLC",`OHLC invariant violated (low<=open,close<=high): ${line}`);
   }
+
+  const rowAnomalies=[];
+  if(isPartialBar){
+    rowAnomalies.push({
+      dataset,
+      symbol,
+      interval,
+      event_time_ms:openTimeMs,
+      code:"PARTIAL_BAR_HALT",
+      detail:`Partial bar closed early (${closeTimeMs-openTimeMs+1}ms < ${intervalMs}ms; trading halt/delisting/migration)`,
+      source_file:sourceFile
+    });
+  }
   if(takerBuyVolume>volume||takerBuyQuoteVolume>quoteVolume){
-    throw codedError("INVALID_VOLUME",`Taker buy volume exceeds total volume: ${line}`);
+    if(strictTakerVolume){
+      throw codedError("INVALID_VOLUME",`Taker buy volume exceeds total volume: ${line}`);
+    }
+    rowAnomalies.push({
+      dataset,
+      symbol,
+      interval,
+      event_time_ms:openTimeMs,
+      code:"TAKER_VOLUME_EXCEEDS_TOTAL",
+      detail:`Upstream taker buy exceeds total (base ${takerBuyVolume}>${volume} or quote ${takerBuyQuoteVolume}>${quoteVolume}); nulled corrupted taker field`,
+      source_file:sourceFile
+    });
+    if(takerBuyVolume>volume)takerBuyVolume=null;
+    if(takerBuyQuoteVolume>quoteVolume)takerBuyQuoteVolume=null;
   }
 
   return {
-    symbol,
-    interval,
-    open_time_ms:openTimeMs,
-    close_time_ms:closeTimeMs,
-    open,
-    high,
-    low,
-    close,
-    volume,
-    quote_volume:quoteVolume,
-    trade_count:tradeCount,
-    taker_buy_volume:takerBuyVolume,
-    taker_buy_quote_volume:takerBuyQuoteVolume,
-    source_file:sourceFile
+    row:{
+      symbol,
+      interval,
+      open_time_ms:openTimeMs,
+      close_time_ms:closeTimeMs,
+      open,
+      high,
+      low,
+      close,
+      volume,
+      quote_volume:quoteVolume,
+      trade_count:tradeCount,
+      taker_buy_volume:takerBuyVolume,
+      taker_buy_quote_volume:takerBuyQuoteVolume,
+      source_file:sourceFile
+    },
+    anomalies:rowAnomalies
   };
 }
 
@@ -249,7 +287,7 @@ export function detectKlineSequenceAnomalies(rows,intervalMs,{dataset,symbol,int
   return {rows:deduped,anomalies};
 }
 
-export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile=""}){
+export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",strictTakerVolume=false}){
   if(kind!=="spot"&&kind!=="perp"){
     throw codedError("INVALID_DATASET",`Unsupported klines kind: ${kind}`);
   }
@@ -278,13 +316,21 @@ export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile=""}){
     }
   }
 
-  const parsed=dataLines.map(line=>parseKlineRow(line,{symbol,interval,intervalMs,sourceFile}));
-  return detectKlineSequenceAnomalies(parsed,intervalMs,{
-    dataset:kind==="spot"?"spot_klines":"perp_klines",
+  const dataset=kind==="spot"?"spot_klines":"perp_klines";
+  const parsedRows=[];
+  const rowAnomalies=[];
+  for(const line of dataLines){
+    const {row,anomalies}=parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume});
+    parsedRows.push(row);
+    rowAnomalies.push(...anomalies);
+  }
+  const seq=detectKlineSequenceAnomalies(parsedRows,intervalMs,{
+    dataset,
     symbol,
     interval,
     sourceFile
   });
+  return {rows:seq.rows,anomalies:[...rowAnomalies,...seq.anomalies]};
 }
 
 export function parseFundingRow(line,{symbol,sourceFile=""}){
