@@ -366,10 +366,10 @@ export function parseFundingRow(line,{symbol,sourceFile=""}){
 
 export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
   const anomalies=[];
-  const byCalc=new Map();
+  const bySlot=new Map();
 
   for(const row of rows){
-    const existing=byCalc.get(row.calc_time_ms);
+    const existing=bySlot.get(row.settlement_slot_ms);
     if(existing){
       const same=existing.last_funding_rate===row.last_funding_rate
         &&existing.funding_interval_hours===row.funding_interval_hours;
@@ -377,17 +377,17 @@ export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
         dataset:"funding_rates",
         symbol:row.symbol||symbol,
         interval:null,
-        event_time_ms:row.calc_time_ms,
+        event_time_ms:row.settlement_slot_ms,
         code:same?"DUPLICATE_FUNDING":"CONFLICTING_FUNDING",
-        detail:`${same?"Duplicate":"Conflicting"} funding calc_time_ms=${row.calc_time_ms}`,
+        detail:`${same?"Duplicate":"Conflicting"} funding settlement at slot=${row.settlement_slot_ms} (calc_time_ms=${row.calc_time_ms})`,
         source_file:row.source_file||sourceFile
       });
       continue;
     }
-    byCalc.set(row.calc_time_ms,row);
+    bySlot.set(row.settlement_slot_ms,row);
   }
 
-  const deduped=[...byCalc.values()].sort(
+  const deduped=[...bySlot.values()].sort(
     (a,b)=>a.settlement_slot_ms-b.settlement_slot_ms||a.calc_time_ms-b.calc_time_ms
   );
   for(let i=1;i<deduped.length;i++){

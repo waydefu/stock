@@ -7,13 +7,13 @@
 2. **Spot 2025-01+ 微秒時間正規化**：Spot 月檔自 2025-01 起由 13 位毫秒改為 16 位微秒，`csv.js` 以 `BigInt` 驗證整微秒邊界並精確轉為 UTC epoch 毫秒。
 3. **Funding Rate 嚴格因果對齊與缺段標記**：真實 `calc_time` 常見 `+0..+31ms` 結算抖動（如 `08:00:00.027Z`）；資料湖同時保存原始 `calc_time_ms` 與四捨五入整點 `settlement_slot_ms`（抖動容限 `<= 60000ms`），並於 `aligned_4h_panel` / `aligned_1d_panel` 嚴格以 `settlement_slot_ms <= close_time_ms AND calc_time_ms <= close_time_ms`（區間結算為 `[open_time_ms, close_time_ms]`）對齊，`event_at_ms = close_time_ms` 與 `verify-split` 切分邊界一致；若任一結算缺漏（`FUNDING_GAP` 或日結算涵蓋時數不足），記錄異常並令 `funding_settled_in_bar = NULL`，絕不輸出低估成本。
 4. **OI 嚴格時點對齊**：`oi_metrics` 僅取 `create_time_ms > open_time_ms AND create_time_ms <= close_time_ms` 的最新紀錄，嚴格排除 `close_time_ms + 1` 之後的資料，且絕不合成前向填補（`KLINE_GAP` 只記於 `ingest_anomalies`）。
-5. **抗存活偏差 Universe**：`config.json` 納入 87 個涵蓋 2021–2024 各輪高流動性與改名／下架／崩盤幣種（並支援 `fetch --discover-symbols` 從 Binance Vision S3 動態探索全交易所非穩定幣／非槓桿 USDT 標的）；`universe_membership` 以 `(effective_from_ms, effective_to_ms, asset_id)` 嚴格隔離月中重上市資產（如 2022-05-31 `LUNAUSDT` 重上市即刻歸零為 `EXCLUDED`，不沿用舊 LUNA 資格），`aligned_4h_panel` / `aligned_1d_panel` 直接帶出點時點 `asset_id`、`universe_status`、`listed_at_ms`。
-6. **三段式時間切分鎖定**：`splits.lock.json` 固定 `TRAIN`（2022–2023）、`VALIDATION`（2024）、`LOCKED_HOLDOUT`（2025–2026-11），未解鎖時 `ingest` 於實體底表即完全剔除盲測列（`lake.duckdb` 零盲測位元組），解鎖後仍嚴格鎖定於 `LOCKED_HOLDOUT.end_ms` 上界內。
+5. **抗存活偏差 Universe**：`config.json` 納入 88 個涵蓋 2021–2024 各輪高流動性與改名／下架／崩盤幣種（並以明確黑名單排除穩定幣與歷史槓桿代幣，絕不誤殺如 `JUPUSDT`、`SYRUPUSDT` 等現貨標的；亦支援 `fetch --discover-symbols` 從 Binance Vision S3 動態探索）；`symbol_asset_epochs` 與 `universe_membership` 以 `(effective_from_ms, effective_to_ms, asset_id)` 嚴格隔離月中重上市資產（即使僅匯入 4H 資料，2022-05-31 `LUNAUSDT` 仍獨立標記為 `LUNAUSDT#relaunch-2022-05-31`）。
+6. **三段式時間切分鎖定**：`splits.lock.json` 固定 `TRAIN`（2022–2023）、`VALIDATION`（2024）、`LOCKED_HOLDOUT`（2025–2026-11）；未解鎖時 `ingest` 在異常偵測與實體寫入前即完全剔除盲測列（`lake.duckdb` 零盲測位元組與異常紀錄），`aligned_4h_panel` / `aligned_1d_panel` 嚴格對齊 `[TRAIN.start_ms, effective_end_ms)` 並與 `verify-split` 一致（需暖身 K 線時改查 `aligned_1d_warmup_panel`）。
 
 ## CLI 用法
 ```bash
-# 下載指定幣種與區間（可先略過或分批下載 daily OI metrics）
-node research/data-lake/cli.js fetch --symbols BTCUSDT,ETHUSDT --intervals 4h,1d --from 2026-11 --to 2026-11 --skip-metrics
+# 下載指定幣種與非盲測驗證區間（可先略過或分批下載 daily OI metrics）
+node research/data-lake/cli.js fetch --symbols BTCUSDT,ETHUSDT --intervals 4h,1d --from 2024-11 --to 2024-11 --skip-metrics
 
 # 驗證解壓並匯入 research/data/lake.duckdb
 node research/data-lake/cli.js ingest

@@ -1,9 +1,19 @@
 CREATE TABLE IF NOT EXISTS lake_meta (
   id INTEGER PRIMARY KEY,
+  train_start_ms BIGINT NOT NULL,
+  validation_start_ms BIGINT NOT NULL,
   holdout_start_ms BIGINT NOT NULL,
   holdout_end_ms BIGINT NOT NULL,
   holdout_unlocked BOOLEAN NOT NULL,
   manifest_sha256 VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS symbol_asset_epochs (
+  symbol VARCHAR NOT NULL,
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms BIGINT NOT NULL,
+  asset_id VARCHAR NOT NULL,
+  PRIMARY KEY (symbol, effective_from_ms)
 );
 
 CREATE TABLE IF NOT EXISTS spot_klines (
@@ -49,7 +59,7 @@ CREATE TABLE IF NOT EXISTS funding_rates (
   funding_interval_hours INTEGER NOT NULL,
   last_funding_rate DOUBLE NOT NULL,
   source_file VARCHAR NOT NULL,
-  PRIMARY KEY (symbol, calc_time_ms)
+  PRIMARY KEY (symbol, settlement_slot_ms)
 );
 
 CREATE TABLE IF NOT EXISTS oi_metrics_raw (
@@ -107,6 +117,9 @@ CREATE OR REPLACE VIEW aligned_4h_panel AS
 WITH meta AS (
   SELECT
     COALESCE(MAX(holdout_unlocked), FALSE) AS holdout_unlocked,
+    COALESCE(MIN(train_start_ms), 0) AS train_start_ms,
+    COALESCE(MIN(validation_start_ms), 0) AS validation_start_ms,
+    COALESCE(MIN(holdout_start_ms), 0) AS holdout_start_ms,
     CASE
       WHEN COALESCE(MAX(holdout_unlocked), FALSE)
         THEN COALESCE(MIN(holdout_end_ms), 0)
@@ -179,11 +192,20 @@ SELECT
       THEN b.spot_close / btc.close
     ELSE NULL
   END AS alt_btc_close,
-  COALESCE(u.asset_id, b.symbol) AS asset_id,
+  COALESCE(ae.asset_id, u.asset_id, b.symbol) AS asset_id,
   u.status AS universe_status,
-  u.listed_at_ms AS listed_at_ms
+  u.listed_at_ms AS listed_at_ms,
+  CASE
+    WHEN b.open_time_ms >= m.holdout_start_ms THEN 'LOCKED_HOLDOUT'
+    WHEN b.open_time_ms >= m.validation_start_ms THEN 'VALIDATION'
+    ELSE 'TRAIN'
+  END AS split_name
 FROM bars b
 CROSS JOIN meta m
+LEFT JOIN symbol_asset_epochs ae
+  ON ae.symbol = b.symbol
+ AND b.open_time_ms >= ae.effective_from_ms
+ AND b.open_time_ms < ae.effective_to_ms
 LEFT JOIN universe_membership u
   ON u.symbol = b.symbol
  AND b.open_time_ms >= u.effective_from_ms
@@ -212,6 +234,7 @@ LEFT JOIN LATERAL (
          SELECT 1
          FROM ingest_anomalies a
          WHERE a.code = 'FUNDING_GAP'
+           AND a.interval IS NULL
            AND a.symbol = b.symbol
            AND a.event_time_ms >= b.open_time_ms
            AND a.event_time_ms <= b.close_time_ms
@@ -240,13 +263,17 @@ LEFT JOIN spot_klines btc
  AND btc.open_time_ms = b.open_time_ms
  AND btc.close_time_ms <= b.close_time_ms
  AND btc.close_time_ms < m.effective_end_ms
-WHERE b.open_time_ms < m.effective_end_ms
+WHERE b.open_time_ms >= m.train_start_ms
+  AND b.open_time_ms < m.effective_end_ms
   AND b.close_time_ms < m.effective_end_ms;
 
-CREATE OR REPLACE VIEW aligned_1d_panel AS
+CREATE OR REPLACE VIEW aligned_1d_warmup_panel AS
 WITH meta AS (
   SELECT
     COALESCE(MAX(holdout_unlocked), FALSE) AS holdout_unlocked,
+    COALESCE(MIN(train_start_ms), 0) AS train_start_ms,
+    COALESCE(MIN(validation_start_ms), 0) AS validation_start_ms,
+    COALESCE(MIN(holdout_start_ms), 0) AS holdout_start_ms,
     CASE
       WHEN COALESCE(MAX(holdout_unlocked), FALSE)
         THEN COALESCE(MIN(holdout_end_ms), 0)
@@ -319,11 +346,21 @@ SELECT
       THEN b.spot_close / btc.close
     ELSE NULL
   END AS alt_btc_close,
-  COALESCE(u.asset_id, b.symbol) AS asset_id,
+  COALESCE(ae.asset_id, u.asset_id, b.symbol) AS asset_id,
   u.status AS universe_status,
-  u.listed_at_ms AS listed_at_ms
+  u.listed_at_ms AS listed_at_ms,
+  CASE
+    WHEN b.open_time_ms < m.train_start_ms THEN 'WARMUP'
+    WHEN b.open_time_ms >= m.holdout_start_ms THEN 'LOCKED_HOLDOUT'
+    WHEN b.open_time_ms >= m.validation_start_ms THEN 'VALIDATION'
+    ELSE 'TRAIN'
+  END AS split_name
 FROM bars b
 CROSS JOIN meta m
+LEFT JOIN symbol_asset_epochs ae
+  ON ae.symbol = b.symbol
+ AND b.open_time_ms >= ae.effective_from_ms
+ AND b.open_time_ms < ae.effective_to_ms
 LEFT JOIN universe_membership u
   ON u.symbol = b.symbol
  AND b.open_time_ms >= u.effective_from_ms
@@ -352,7 +389,7 @@ LEFT JOIN LATERAL (
        AND NOT EXISTS (
          SELECT 1
          FROM ingest_anomalies a
-         WHERE a.code = 'FUNDING_GAP'
+         WHERE a.code IN ('FUNDING_GAP', 'FUNDING_INCOMPLETE_DAY')
            AND a.symbol = b.symbol
            AND a.event_time_ms >= b.open_time_ms
            AND a.event_time_ms <= b.close_time_ms
@@ -383,3 +420,8 @@ LEFT JOIN spot_klines btc
  AND btc.close_time_ms < m.effective_end_ms
 WHERE b.open_time_ms < m.effective_end_ms
   AND b.close_time_ms < m.effective_end_ms;
+
+CREATE OR REPLACE VIEW aligned_1d_panel AS
+SELECT *
+FROM aligned_1d_warmup_panel
+WHERE split_name <> 'WARMUP';

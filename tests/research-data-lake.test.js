@@ -1309,3 +1309,182 @@ test("23. WAL journal recovers hard crash before next batch, duplicate symbols d
     rmSync(tmp,{recursive:true,force:true});
   }
 });
+
+test("24. Locked holdout leaves zero ingest_anomalies trace AND aligned_1d_panel matches TRAIN start while warmup stays in aligned_1d_warmup_panel",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-anom-warmup-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const writeArchived=(relPath,csvName,csvText)=>{
+      const z=buildSingleEntryZip(csvName,csvText);
+      const hex=createHash("sha256").update(z).digest("hex");
+      const full=join(rawDir,relPath);
+      mkdirSync(dirname(full),{recursive:true});
+      writeFileSync(full,z);
+      writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+    };
+
+    const tDec31_12=Date.UTC(2024,11,31,12,0,0);
+    const tJan01_00=Date.UTC(2025,0,1,0,0,0);
+    const tWarmup=Date.UTC(2021,11,31,0,0,0);
+    const tTrain=Date.UTC(2022,0,1,0,0,0);
+
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-12.zip","BTCUSDT-4h-2024-12.csv",
+      `${tDec31_12},93000,93500,92500,93200,100,${tDec31_12+INTERVAL_MS["4h"]-1},9320000,500,50,4660000,0\n`
+    );
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2025-01.zip","BTCUSDT-4h-2025-01.csv",
+      `${tJan01_00*1000},93500,94500,93000,94000,100,${(tJan01_00+INTERVAL_MS["4h"]-1)*1000+999},9400000,500,50,4700000,0\n`
+    );
+    writeArchived("data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2021-12.zip","BTCUSDT-1d-2021-12.csv",
+      `${tWarmup},46000,47000,45500,46200,500,${tWarmup+INTERVAL_MS["1d"]-1},23100000,1000,250,11550000,0\n`
+    );
+    writeArchived("data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2022-01.zip","BTCUSDT-1d-2022-01.csv",
+      `${tTrain},46200,47900,46200,47700,500,${tTrain+INTERVAL_MS["1d"]-1},23850000,1000,250,11925000,0\n`
+    );
+
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:false});
+    // Zero KLINE_GAP referencing 2025-01 holdout file or timestamp!
+    const anoms=runDuckdbSql(dbPath,"SELECT code, detail, source_file FROM ingest_anomalies;",{json:true});
+    assert.deepEqual(anoms,[]);
+
+    // aligned_1d_panel strictly excludes 2021-12-31 warmup; its event_at_ms passes verifySplitGuard as TRAIN
+    const panel1d=runDuckdbSql(dbPath,"SELECT open_time_ms, event_at_ms, split_name FROM aligned_1d_panel ORDER BY open_time_ms;",{json:true});
+    assert.equal(panel1d.length,1);
+    assert.equal(panel1d[0].open_time_ms,tTrain);
+    assert.equal(panel1d[0].split_name,"TRAIN");
+    assert.equal(verifySplitGuard({splitsLock:SPLITS_LOCK,queryEndMs:panel1d[0].event_at_ms}).split,"TRAIN");
+
+    // aligned_1d_warmup_panel retains 2021-12-31 explicitly tagged WARMUP for indicator warmup
+    const warmup1d=runDuckdbSql(dbPath,"SELECT open_time_ms, split_name FROM aligned_1d_warmup_panel ORDER BY open_time_ms;",{json:true});
+    assert.deepEqual(warmup1d.map(r=>r.split_name),["WARMUP","TRAIN"]);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("25. Afternoon missing funding never poisons morning 4h bar, and duplicate same-slot funding cannot mask a missing settlement",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-funding-slot-"));
+  try{
+    const dayOpen=Date.UTC(2024,0,1,0,0,0);
+    const t00=Date.UTC(2024,0,1,0,0,0);
+    const t08=Date.UTC(2024,0,1,8,0,0);
+    const t16=Date.UTC(2024,0,1,16,0,0);
+
+    const runCase=(dirName,fundingRows)=>{
+      const dir=join(tmp,dirName);
+      const rawDir=join(dir,"raw");
+      const dbPath=join(dir,"lake.duckdb");
+      const writeArchived=(relPath,csvName,csvText)=>{
+        const z=buildSingleEntryZip(csvName,csvText);
+        const hex=createHash("sha256").update(z).digest("hex");
+        const full=join(rawDir,relPath);
+        mkdirSync(dirname(full),{recursive:true});
+        writeFileSync(full,z);
+        writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+      };
+      writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip","BTCUSDT-4h-2024-01.csv",
+        `${dayOpen},42000,42500,41800,42200,50,${dayOpen+INTERVAL_MS["4h"]-1},2110000,500,25,1055000,0\n`
+      );
+      writeArchived("data/spot/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2024-01.zip","BTCUSDT-1d-2024-01.csv",
+        `${dayOpen},42000,43000,41500,42500,100,${dayOpen+INTERVAL_MS["1d"]-1},4250000,1000,50,2125000,0\n`
+      );
+      writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-01.zip","BTCUSDT-fundingRate-2024-01.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",...fundingRows].join("\n")+"\n"
+      );
+      ingestDataLake({config:CONFIG,dataDir:dir,dbPath,splitsLock:SPLITS_LOCK});
+      const r4h=runDuckdbSql(dbPath,"SELECT funding_settled_in_bar FROM aligned_4h_panel WHERE symbol='BTCUSDT';",{json:true})[0];
+      const r1d=runDuckdbSql(dbPath,"SELECT funding_settled_in_bar FROM aligned_1d_panel WHERE symbol='BTCUSDT';",{json:true})[0];
+      const anoms=runDuckdbSql(dbPath,"SELECT code FROM ingest_anomalies ORDER BY code;",{json:true}).map(r=>r.code);
+      return {h4:r4h.funding_settled_in_bar,d1:r1d.funding_settled_in_bar,anoms};
+    };
+
+    // Control: 00:00, 08:00, 16:00 all present
+    const full=runCase("full",[`${t00},8,0.001`,`${t08},8,0.001`,`${t16},8,0.001`]);
+    assert.ok(Math.abs(full.h4-0.001)<1e-12);
+    assert.ok(Math.abs(full.d1-0.003)<1e-12);
+    assert.deepEqual(full.anoms,[]);
+
+    // Missing afternoon 16:00: morning 00:00-04:00 4h bar STILL equals 0.001 (zero lookahead!), 1d bar is NULL + FUNDING_INCOMPLETE_DAY
+    const miss16=runCase("miss16",[`${t00},8,0.001`,`${t08},8,0.001`]);
+    assert.ok(Math.abs(miss16.h4-0.001)<1e-12);
+    assert.equal(miss16.d1,null);
+    assert.ok(miss16.anoms.includes("FUNDING_INCOMPLETE_DAY"));
+
+    // Duplicate same-slot 08:00:00.002 & 08:00:00.003 with 16:00 missing: deduplicated by slot, 1d is NULL + DUPLICATE_FUNDING + FUNDING_INCOMPLETE_DAY
+    const dupSlot=runCase("dupSlot",[`${t00},8,0.001`,`${t08+2},8,0.001`,`${t08+3},8,0.001`]);
+    assert.ok(Math.abs(dupSlot.h4-0.001)<1e-12);
+    assert.equal(dupSlot.d1,null);
+    assert.ok(dupSlot.anoms.includes("DUPLICATE_FUNDING"));
+    assert.ok(dupSlot.anoms.includes("FUNDING_INCOMPLETE_DAY"));
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("26. JUPUSDT & SYRUPUSDT never falsely excluded as leveraged tokens AND 4h-only LUNAUSDT ingest separates relaunched asset_id",async t=>{
+  // S3 discovery keeps JUPUSDT & SYRUPUSDT while excluding real leveraged tokens & stables
+  const mockXml=`<ListBucketResult>
+    <CommonPrefixes><Prefix>data/spot/monthly/klines/JUPUSDT/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>data/spot/monthly/klines/SYRUPUSDT/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>data/spot/monthly/klines/SOLUSDT/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>data/spot/monthly/klines/BTCUPUSDT/</Prefix></CommonPrefixes>
+    <CommonPrefixes><Prefix>data/spot/monthly/klines/USDCUSDT/</Prefix></CommonPrefixes>
+  </ListBucketResult>`;
+  const discovered=await discoverSpotUsdtSymbols({
+    config:CONFIG,
+    fetchImpl:async()=>new Response(mockXml,{status:200})
+  });
+  assert.deepEqual(discovered,["JUPUSDT","SOLUSDT","SYRUPUSDT"]);
+
+  // computeUniverseMembership selects JUPUSDT normally when eligible
+  const makeDaily=(symbol,startIso,days,dailyQuoteVol)=>{
+    const startMs=Date.parse(startIso);
+    return Array.from({length:days},(_,i)=>{
+      const open=startMs+i*86400000;
+      return {symbol,interval:"1d",open_time_ms:open,close_time_ms:open+86400000-1,quote_volume:dailyQuoteVol};
+    });
+  };
+  const jupUni=computeUniverseMembership({
+    dailyKlines:makeDaily("JUPUSDT","2024-01-31T00:00:00.000Z",95,60_000_000),
+    config:CONFIG,
+    months:["2024-05"]
+  });
+  assert.equal(jupUni.find(r=>r.symbol==="JUPUSDT")?.status,"SELECTED");
+
+  // 4h-only LUNAUSDT ingest (zero 1d klines) MUST still isolate May 31 relaunch via symbol_asset_epochs
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed for 4h-only asset_id subcheck");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-luna-4h-only-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const tOld=Date.UTC(2022,4,13,0,0,0);
+    const tNew=Date.UTC(2022,4,31,4,0,0);
+    const rel="data/spot/monthly/klines/LUNAUSDT/4h/LUNAUSDT-4h-2022-05.zip";
+    const z=buildSingleEntryZip("LUNAUSDT-4h-2022-05.csv",[
+      `${tOld},0.0001,0.0001,0.00004,0.00005,1000000,${tOld+INTERVAL_MS["4h"]-1},50,1000,500000,25,0`,
+      `${tNew},1,10,1,8.6063,1000000,${tNew+INTERVAL_MS["4h"]-1},8606300,1000,500000,4303150,0`
+    ].join("\n")+"\n");
+    const hex=createHash("sha256").update(z).digest("hex");
+    const full=join(rawDir,rel);
+    mkdirSync(dirname(full),{recursive:true});
+    writeFileSync(full,z);
+    writeFileSync(`${full}.CHECKSUM`,`${hex}  LUNAUSDT-4h-2022-05.zip\n`);
+
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK});
+    const rows=runDuckdbSql(dbPath,"SELECT open_time_ms, asset_id FROM aligned_4h_panel WHERE symbol='LUNAUSDT' ORDER BY open_time_ms;",{json:true});
+    assert.deepEqual(rows.map(r=>r.asset_id),["LUNAUSDT","LUNAUSDT#relaunch-2022-05-31"]);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});

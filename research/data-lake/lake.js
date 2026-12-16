@@ -115,7 +115,7 @@ export function computeUniverseMembership({dailyKlines,config,months}){
   const rules=config.universe_rules;
   const lifecycle=config.symbol_lifecycle||{};
   const excludedSet=new Set(config.excluded_symbols||[]);
-  const isExcludedNonSpotAsset=sym=>excludedSet.has(sym)||/(?:UP|DOWN|BULL|BEAR)USDT$/.test(sym);
+  const isExcludedNonSpotAsset=sym=>excludedSet.has(sym);
   const bySymbol=new Map();
 
   for(const row of dailyKlines){
@@ -357,6 +357,8 @@ export function ingestDataLake({
   }
 
   const effectiveSplits=splitsLock||JSON.parse(readFileSync(new URL("./splits.lock.json",import.meta.url),"utf8"));
+  const trainStartMs=effectiveSplits.splits.TRAIN.start_ms;
+  const validationStartMs=effectiveSplits.splits.VALIDATION.start_ms;
   const holdoutStartMs=effectiveSplits.splits.LOCKED_HOLDOUT.start_ms;
   const holdoutEndMs=effectiveSplits.splits.LOCKED_HOLDOUT.end_ms;
   const holdoutUnlocked=Boolean(unlockHoldout||effectiveSplits.holdout_unlocked);
@@ -407,6 +409,7 @@ export function ingestDataLake({
   const oiRawRows=[];
   const anomalies=[];
   let classifiedCount=0;
+  let totalRawRows=0;
 
   for(const zipPath of zipFiles){
     const relPath=zipPath.slice(rawDir.length+1).replaceAll("\\","/");
@@ -440,12 +443,18 @@ export function ingestDataLake({
         csvText,
         sourceFile:relPath
       });
+      totalRawRows+=parsed.rows.length;
+      const visible=parsed.rows.filter(r=>r.open_time_ms<effectiveUpperMs&&r.close_time_ms<effectiveUpperMs);
       const target=meta.dataset==="spot_klines"?spotByKey:perpByKey;
       const key=`${meta.symbol}|${meta.interval}`;
-      if(!target.has(key))target.set(key,[]);
-      target.get(key).push(...parsed.rows);
+      if(visible.length>0){
+        if(!target.has(key))target.set(key,[]);
+        target.get(key).push(...visible);
+      }
       for(const a of parsed.anomalies){
-        if(a.code!=="KLINE_GAP")anomalies.push(a);
+        if(a.code!=="KLINE_GAP"&&(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs)){
+          anomalies.push(a);
+        }
       }
     }else if(meta.dataset==="funding_rates"){
       const parsed=parseFundingCsv({
@@ -453,10 +462,16 @@ export function ingestDataLake({
         csvText,
         sourceFile:relPath
       });
-      if(!fundingBySymbol.has(meta.symbol))fundingBySymbol.set(meta.symbol,[]);
-      fundingBySymbol.get(meta.symbol).push(...parsed.rows);
+      totalRawRows+=parsed.rows.length;
+      const visible=parsed.rows.filter(r=>r.settlement_slot_ms<effectiveUpperMs&&r.calc_time_ms<effectiveUpperMs);
+      if(visible.length>0){
+        if(!fundingBySymbol.has(meta.symbol))fundingBySymbol.set(meta.symbol,[]);
+        fundingBySymbol.get(meta.symbol).push(...visible);
+      }
       for(const a of parsed.anomalies){
-        if(a.code!=="FUNDING_GAP")anomalies.push(a);
+        if(a.code!=="FUNDING_GAP"&&(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs)){
+          anomalies.push(a);
+        }
       }
     }else if(meta.dataset==="oi_metrics_raw"){
       const parsed=parseMetricsCsv({
@@ -464,12 +479,26 @@ export function ingestDataLake({
         csvText,
         sourceFile:relPath
       });
-      oiRawRows.push(...parsed.rows);
-      anomalies.push(...parsed.anomalies);
+      totalRawRows+=parsed.rows.length;
+      const visible=parsed.rows.filter(r=>r.create_time_ms<effectiveUpperMs);
+      oiRawRows.push(...visible);
+      for(const a of parsed.anomalies){
+        if(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs){
+          anomalies.push(a);
+        }
+      }
     }
   }
 
-  const allSpotRows=[];
+  if(classifiedCount===0||totalRawRows===0){
+    throw codedError(
+      "NO_RAW_DATA",
+      `No recognized Binance Vision records parsed from ${rawDir} (zips=${zipFiles.length}, classified=${classifiedCount}, rows=${totalRawRows})`
+    );
+  }
+
+  // Sequence & gap detection runs strictly on pre-ceiling rows so locked holdout files leave ZERO trace in ingest_anomalies.
+  const spotRows=[];
   for(const [key,rows] of spotByKey.entries()){
     const [symbol,interval]=key.split("|");
     const checked=detectKlineSequenceAnomalies(rows,INTERVAL_MS[interval],{
@@ -477,11 +506,11 @@ export function ingestDataLake({
       symbol,
       interval
     });
-    allSpotRows.push(...checked.rows);
+    spotRows.push(...checked.rows);
     anomalies.push(...checked.anomalies);
   }
 
-  const allPerpRows=[];
+  const perpRows=[];
   for(const [key,rows] of perpByKey.entries()){
     const [symbol,interval]=key.split("|");
     const checked=detectKlineSequenceAnomalies(rows,INTERVAL_MS[interval],{
@@ -489,14 +518,14 @@ export function ingestDataLake({
       symbol,
       interval
     });
-    allPerpRows.push(...checked.rows);
+    perpRows.push(...checked.rows);
     anomalies.push(...checked.anomalies);
   }
 
-  const allFunding=[];
+  const finalFunding=[];
   for(const [symbol,rows] of [...fundingBySymbol.entries()].sort((a,b)=>a[0].localeCompare(b[0]))){
     const checked=detectFundingSequenceAnomalies(rows,{symbol});
-    allFunding.push(...checked.rows);
+    finalFunding.push(...checked.rows);
     anomalies.push(...checked.anomalies);
   }
 
@@ -505,23 +534,9 @@ export function ingestDataLake({
     const k=`${r.symbol}|${r.create_time_ms}`;
     if(!dedupOi.has(k))dedupOi.set(k,r);
   }
-  const allOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
+  const finalOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
 
-  const totalRawRows=allSpotRows.length+allPerpRows.length+allFunding.length+allOiRaw.length;
-  if(classifiedCount===0||totalRawRows===0){
-    throw codedError(
-      "NO_RAW_DATA",
-      `No recognized Binance Vision records parsed from ${rawDir} (zips=${zipFiles.length}, classified=${classifiedCount}, rows=${totalRawRows})`
-    );
-  }
-
-  // Physically seal base tables at effectiveUpperMs so locked holdout records never enter lake.duckdb.
-  const spotRows=allSpotRows.filter(r=>r.open_time_ms<effectiveUpperMs&&r.close_time_ms<effectiveUpperMs);
-  const perpRows=allPerpRows.filter(r=>r.open_time_ms<effectiveUpperMs&&r.close_time_ms<effectiveUpperMs);
-  const finalFunding=allFunding.filter(r=>r.settlement_slot_ms<effectiveUpperMs&&r.calc_time_ms<effectiveUpperMs);
-  const finalOiRaw=allOiRaw.filter(r=>r.create_time_ms<effectiveUpperMs);
-
-  // Flag any 1d bar whose in-bar funding settlement hours are incomplete (even if missing first/last slot of day).
+  // Flag any 1d bar whose in-bar funding settlement hours are incomplete as FUNDING_INCOMPLETE_DAY at bar close (never poisoning earlier 4h bars).
   const fundingBySymDay=new Map();
   for(const f of finalFunding){
     const dayOpen=Math.floor(f.settlement_slot_ms/DAY_MS)*DAY_MS;
@@ -529,11 +544,6 @@ export function ingestDataLake({
     if(!fundingBySymDay.has(k))fundingBySymDay.set(k,{hours:0,sourceFile:f.source_file});
     fundingBySymDay.get(k).hours+=f.funding_interval_hours;
   }
-  const existingGapDayKeys=new Set(
-    anomalies
-      .filter(a=>a.code==="FUNDING_GAP"&&Number.isFinite(a.event_time_ms))
-      .map(a=>`${a.symbol}|${Math.floor(a.event_time_ms/DAY_MS)*DAY_MS}`)
-  );
   const seenDailyFundingDays=new Set();
   for(const bar of [...spotRows,...perpRows]){
     if(bar.interval!=="1d")continue;
@@ -543,17 +553,16 @@ export function ingestDataLake({
     const info=fundingBySymDay.get(k);
     if(!info)continue;
     const expectedHours=(bar.close_time_ms-bar.open_time_ms+1)/3600000;
-    if(info.hours<expectedHours&&!existingGapDayKeys.has(k)){
+    if(info.hours<expectedHours){
       anomalies.push({
         dataset:"funding_rates",
         symbol:bar.symbol,
         interval:"1d",
-        event_time_ms:bar.open_time_ms,
-        code:"FUNDING_GAP",
+        event_time_ms:bar.close_time_ms,
+        code:"FUNDING_INCOMPLETE_DAY",
         detail:`Incomplete daily funding settlements (${info.hours}h covered < ${expectedHours}h expected)`,
         source_file:info.sourceFile||bar.source_file
       });
-      existingGapDayKeys.add(k);
     }
   }
 
@@ -568,6 +577,26 @@ export function ingestDataLake({
       `All ${totalRawRows} parsed records fall at or past locked split boundary (${new Date(effectiveUpperMs).toISOString()}); pass --unlock-holdout to ingest LOCKED_HOLDOUT`
     );
   }
+
+  const assetEpochRows=[];
+  for(const [sym,lc] of Object.entries(config.symbol_lifecycle||{})){
+    const relaunchedAtMs=lc?.relaunched_at_iso?Date.parse(lc.relaunched_at_iso):NaN;
+    if(Number.isFinite(relaunchedAtMs)){
+      assetEpochRows.push({
+        symbol:sym,
+        effective_from_ms:0,
+        effective_to_ms:relaunchedAtMs,
+        asset_id:sym
+      });
+      assetEpochRows.push({
+        symbol:sym,
+        effective_from_ms:relaunchedAtMs,
+        effective_to_ms:Number.MAX_SAFE_INTEGER,
+        asset_id:`${sym}#relaunch-${lc.relaunched_at_iso.slice(0,10)}`
+      });
+    }
+  }
+  assetEpochRows.sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.effective_from_ms-b.effective_from_ms);
 
   const allMonths=enumerateMonths(config.date_window.start_month,config.date_window.end_month);
   const allowedMonths=allMonths.filter(m=>{
@@ -591,6 +620,7 @@ export function ingestDataLake({
     const fundingCsv=join(tmpDir,"funding_rates.csv");
     const oiCsv=join(tmpDir,"oi_metrics_raw.csv");
     const universeCsv=join(tmpDir,"universe_membership.csv");
+    const epochCsv=join(tmpDir,"symbol_asset_epochs.csv");
     const anomalyCsv=join(tmpDir,"ingest_anomalies.csv");
 
     const klineHeaders=[
@@ -640,6 +670,13 @@ export function ingestDataLake({
     );
 
     writeCsvTable(
+      epochCsv,
+      ["symbol","effective_from_ms","effective_to_ms","asset_id"],
+      assetEpochRows,
+      [r=>r.symbol,r=>r.effective_from_ms,r=>r.effective_to_ms,r=>r.asset_id]
+    );
+
+    writeCsvTable(
       anomalyCsv,
       ["dataset","symbol","interval","event_time_ms","code","detail","source_file"],
       visibleAnomalies,
@@ -650,8 +687,9 @@ export function ingestDataLake({
     const loadSql=`
 ${schemaSql}
 DELETE FROM lake_meta;
-INSERT INTO lake_meta (id, holdout_start_ms, holdout_end_ms, holdout_unlocked, manifest_sha256)
-VALUES (1, ${holdoutStartMs}, ${holdoutEndMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
+INSERT INTO lake_meta (id, train_start_ms, validation_start_ms, holdout_start_ms, holdout_end_ms, holdout_unlocked, manifest_sha256)
+VALUES (1, ${trainStartMs}, ${validationStartMs}, ${holdoutStartMs}, ${holdoutEndMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
+DELETE FROM symbol_asset_epochs;
 DELETE FROM spot_klines;
 DELETE FROM perp_klines;
 DELETE FROM funding_rates;
@@ -660,6 +698,7 @@ DELETE FROM oi_metrics;
 DELETE FROM universe_membership;
 DELETE FROM ingest_anomalies;
 
+COPY symbol_asset_epochs FROM ${sqlStr(epochCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY spot_klines FROM ${sqlStr(spotCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY perp_klines FROM ${sqlStr(perpCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY funding_rates FROM ${sqlStr(fundingCsv)} (HEADER, DELIMITER ',', NULL '');

@@ -211,7 +211,7 @@ export async function discoverSpotUsdtSymbols({
     for(const m of xml.matchAll(/<Prefix>data\/spot\/monthly\/klines\/([A-Z0-9]+)\/<\/Prefix>/g)){
       const s=m[1];
       if(!SYMBOL_RE.test(s))continue;
-      if(excluded.has(s)||/(?:UP|DOWN|BULL|BEAR)USDT$/.test(s))continue;
+      if(excluded.has(s))continue;
       syms.push(s);
     }
     const next=xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/);
@@ -281,20 +281,6 @@ async function fetchOneArtifact(spec,{rawDir,journalPath=null,fetchImpl,timeoutM
   const zipBuffer=Buffer.from(await zipRes.arrayBuffer());
   const sha256=verifyChecksum(zipBuffer,checksumText,spec.filename);
 
-  mkdirSync(dirname(zipPath),{recursive:true});
-  const tmpZip=`${zipPath}.tmp`;
-  const tmpSum=`${checksumPath}.tmp`;
-  try{
-    writeFileSync(tmpZip,zipBuffer);
-    writeFileSync(tmpSum,checksumText,"utf8");
-    renameSync(tmpZip,zipPath);
-    renameSync(tmpSum,checksumPath);
-  }catch(err){
-    rmSync(tmpZip,{force:true});
-    rmSync(tmpSum,{force:true});
-    throw err;
-  }
-
   const record={
     dataset:spec.dataset,
     symbol:spec.symbol,
@@ -305,8 +291,23 @@ async function fetchOneArtifact(spec,{rawDir,journalPath=null,fetchImpl,timeoutM
     bytes:zipBuffer.length,
     rel_path:spec.relPath
   };
-  if(journalPath){
-    appendFileSync(journalPath,JSON.stringify(record)+"\n","utf8");
+
+  mkdirSync(dirname(zipPath),{recursive:true});
+  const tmpZip=`${zipPath}.tmp`;
+  const tmpSum=`${checksumPath}.tmp`;
+  try{
+    writeFileSync(tmpSum,checksumText,"utf8");
+    writeFileSync(tmpZip,zipBuffer);
+    // Write-Ahead Log BEFORE publishing .zip into rawDir so even SIGKILL right after rename is 100% recoverable.
+    if(journalPath){
+      appendFileSync(journalPath,JSON.stringify(record)+"\n","utf8");
+    }
+    renameSync(tmpSum,checksumPath);
+    renameSync(tmpZip,zipPath);
+  }catch(err){
+    rmSync(tmpZip,{force:true});
+    rmSync(tmpSum,{force:true});
+    throw err;
   }
 
   return {
