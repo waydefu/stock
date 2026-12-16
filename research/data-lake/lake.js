@@ -120,25 +120,31 @@ export function computeUniverseMembership({dailyKlines,config,months}){
       const rows=bySymbol.get(symbol)||[];
       // Strict point-in-time: ONLY bars closed strictly before monthStartMs.
       const priorRows=rows.filter(r=>r.close_time_ms<monthStartMs);
+      if(priorRows.length===0){
+        continue;
+      }
       const lc=lifecycle[symbol]||null;
       const aliasOf=lc?.alias_of??null;
 
-      let effectiveListedAtMs=priorRows.length>0?priorRows[0].open_time_ms:null;
+      let effectiveListedAtMs=priorRows[0].open_time_ms;
       if(aliasOf&&lc?.effective_month&&asOfMonth>=lc.effective_month){
         const predRows=(bySymbol.get(aliasOf)||[]).filter(r=>r.close_time_ms<monthStartMs);
         if(predRows.length>0){
-          const predListed=predRows[0].open_time_ms;
-          effectiveListedAtMs=effectiveListedAtMs===null?predListed:Math.min(effectiveListedAtMs,predListed);
+          effectiveListedAtMs=Math.min(effectiveListedAtMs,predRows[0].open_time_ms);
         }
       }
 
-      if(effectiveListedAtMs===null){
-        continue;
-      }
-
       const trailingRows=priorRows.filter(r=>r.open_time_ms>=windowStartMs);
-      const trailingQuoteVol=trailingRows.reduce((acc,r)=>acc+r.quote_volume,0);
-      const daysPresent=trailingRows.length;
+      let trailingQuoteVol=trailingRows.reduce((acc,r)=>acc+r.quote_volume,0);
+      let daysPresent=trailingRows.length;
+      if(aliasOf&&lc?.effective_month&&asOfMonth>=lc.effective_month&&daysPresent<rules.trailing_days){
+        const successorFirstOpenMs=trailingRows.length>0?trailingRows[0].open_time_ms:monthStartMs;
+        const predTrailingRows=(bySymbol.get(aliasOf)||[]).filter(
+          r=>r.open_time_ms>=windowStartMs&&r.close_time_ms<monthStartMs&&r.open_time_ms<successorFirstOpenMs
+        );
+        trailingQuoteVol+=predTrailingRows.reduce((acc,r)=>acc+r.quote_volume,0);
+        daysPresent+=predTrailingRows.length;
+      }
       const listedDays=(monthStartMs-effectiveListedAtMs)/DAY_MS;
 
       if(lc?.migrated_to&&lc.effective_month&&asOfMonth>=lc.effective_month){
@@ -275,10 +281,11 @@ export function ingestDataLake({
 
     const zipBuf=readFileSync(zipPath);
     const checksumPath=`${zipPath}.CHECKSUM`;
-    if(existsSync(checksumPath)){
-      const sumText=readFileSync(checksumPath,"utf8");
-      verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
+    if(!existsSync(checksumPath)){
+      throw codedError("INVALID_CHECKSUM",`Missing checksum file for ${relPath}`);
     }
+    const sumText=readFileSync(checksumPath,"utf8");
+    verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
 
     const {content}=extractSingleFileZip(zipBuf);
     const csvText=content.toString("utf8");

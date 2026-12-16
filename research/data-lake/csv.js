@@ -89,6 +89,9 @@ export function normalizeVisionTimestamp(rawOpen,rawClose,intervalMs){
     throw codedError("INVALID_TIMESTAMP",`Out-of-range epoch ms: ${openTimeMs}, ${closeTimeMs}`);
   }
   if(intervalMs!==undefined&&intervalMs!==null){
+    if(openTimeMs%intervalMs!==0){
+      throw codedError("INVALID_TIMESTAMP",`Kline open_time_ms is not aligned to ${intervalMs}ms UTC grid: ${openTimeMs}`);
+    }
     if(closeTimeMs-openTimeMs+1!==intervalMs){
       throw codedError("INVALID_TIMESTAMP",`Kline duration mismatch: expected ${intervalMs}ms, got ${closeTimeMs-openTimeMs+1}ms`);
     }
@@ -266,10 +269,13 @@ export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile=""}){
     }
     dataLines=lines;
   }else{
-    if(lines[0]!==PERP_HEADER){
-      throw codedError("UNEXPECTED_HEADER",`Expected perp header "${PERP_HEADER}", found: ${lines[0]}`);
+    if(lines[0]===PERP_HEADER){
+      dataLines=lines.slice(1);
+    }else if(/^\d/.test(lines[0])){
+      dataLines=lines;
+    }else{
+      throw codedError("UNEXPECTED_HEADER",`Expected perp header "${PERP_HEADER}" or headerless numeric row, found: ${lines[0]}`);
     }
-    dataLines=lines.slice(1);
   }
 
   const parsed=dataLines.map(line=>parseKlineRow(line,{symbol,interval,intervalMs,sourceFile}));

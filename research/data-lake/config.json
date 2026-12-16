@@ -5,6 +5,7 @@
   ],
   "intervals": ["4h", "1d"],
   "date_window": {
+    "warmup_start_month": "2021-10",
     "start_month": "2022-01",
     "end_month": "2026-11"
   },

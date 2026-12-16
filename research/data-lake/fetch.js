@@ -261,6 +261,22 @@ export async function fetchDataLake({
   mkdirSync(rawDir,{recursive:true});
 
   const specs=[];
+  const warmupStart=config.date_window?.warmup_start_month??null;
+  if(warmupStart&&fromMonth===config.date_window?.start_month&&warmupStart<fromMonth&&intervals.includes("1d")){
+    const allWarmup=enumerateMonths(warmupStart,fromMonth).filter(m=>m<fromMonth);
+    for(const symbol of validSymbols){
+      for(const month of allWarmup){
+        specs.push(buildVisionArtifactSpec({
+          dataset:"spot_klines",
+          symbol,
+          interval:"1d",
+          period:month,
+          baseOrigin,
+          allowedOrigins:config.allowed_origins
+        }));
+      }
+    }
+  }
   for(const symbol of validSymbols){
     for(const interval of intervals){
       for(const month of months){

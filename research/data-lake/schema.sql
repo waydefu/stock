@@ -139,6 +139,7 @@ SELECT
   fund.funding_settlement_slot_ms,
   fund.funding_interval_hours,
   fund.funding_rate,
+  fsum.funding_settled_in_bar,
   oi.oi_last_create_time_ms,
   oi.sum_open_interest,
   oi.sum_open_interest_value,
@@ -171,6 +172,14 @@ LEFT JOIN LATERAL (
   ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
   LIMIT 1
 ) fund ON TRUE
+LEFT JOIN LATERAL (
+  SELECT
+    CASE WHEN COUNT(*) > 0 THEN SUM(f2.last_funding_rate) ELSE NULL END AS funding_settled_in_bar
+  FROM funding_rates f2
+  WHERE f2.symbol = b.symbol
+    AND f2.settlement_slot_ms > b.open_time_ms
+    AND f2.settlement_slot_ms <= b.event_at_ms
+) fsum ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '4h'
@@ -229,6 +238,7 @@ SELECT
   fund.funding_settlement_slot_ms,
   fund.funding_interval_hours,
   fund.funding_rate,
+  fsum.funding_settled_in_bar,
   oi.oi_last_create_time_ms,
   oi.sum_open_interest,
   oi.sum_open_interest_value,
@@ -261,6 +271,14 @@ LEFT JOIN LATERAL (
   ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
   LIMIT 1
 ) fund ON TRUE
+LEFT JOIN LATERAL (
+  SELECT
+    CASE WHEN COUNT(*) > 0 THEN SUM(f2.last_funding_rate) ELSE NULL END AS funding_settled_in_bar
+  FROM funding_rates f2
+  WHERE f2.symbol = b.symbol
+    AND f2.settlement_slot_ms > b.open_time_ms
+    AND f2.settlement_slot_ms <= b.event_at_ms
+) fsum ON TRUE
 LEFT JOIN oi_metrics oi
   ON oi.symbol = b.symbol
  AND oi.interval = '1d'
