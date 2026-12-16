@@ -19,6 +19,8 @@ function computeOiDeltaSeries(bars){
     const curr=bars[i].sum_open_interest_value;
     if(typeof prev==="number"&&typeof curr==="number"&&Number.isFinite(prev)&&Number.isFinite(curr)&&prev>0){
       deltas.push((curr-prev)/prev);
+    }else{
+      deltas.push(null);
     }
   }
   return deltas;
@@ -63,10 +65,11 @@ export const fundingOiCrowdingFilterStrategy=Object.freeze({
       const oiZ=computeZScore(oiDeltas,p.zWindow,10);
       const latestFunding=bars[bars.length-1].funding_rate;
 
-      const isOverheated=priceUp&&fundingZ!==null&&fundingZ>p.fundingOverheatZ&&(oiZ===null||oiZ>p.oiSurgeZ);
+      const isOverheated=priceUp&&fundingZ!==null&&fundingZ>p.fundingOverheatZ&&oiZ!==null&&oiZ>p.oiSurgeZ;
+      const isExtremeFundingOnly=priceUp&&oiZ===null&&fundingZ!==null&&fundingZ>p.fundingOverheatZ+0.5;
       const isHeld=(ctx.currentWeights[symbol]||0)>0;
 
-      const breakoutEntry=close>donEntry.high&&fast>slow&&!isOverheated;
+      const breakoutEntry=close>donEntry.high&&fast>slow&&!isOverheated&&!isExtremeFundingOnly;
       const flushRecovery=typeof latestFunding==="number"&&latestFunding<0&&priceUp&&fast>=slow&&close>donExit.low;
       const holdAlive=isHeld&&close>donExit.low&&fast>=slow;
 
@@ -74,6 +77,8 @@ export const fundingOiCrowdingFilterStrategy=Object.freeze({
         let weight=p.capWeight;
         if(isHeld&&isOverheated){
           weight*=0.5;
+        }else if(isHeld&&isExtremeFundingOnly){
+          weight*=0.75;
         }else if(fundingZ!==null&&fundingZ>=0.5&&!flushRecovery){
           weight*=0.75;
         }

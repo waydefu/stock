@@ -1,3 +1,4 @@
+import {verifySplitGuard} from "../data-lake/lake.js";
 import {
   BACKTEST_MODES,
   buildContext,
@@ -43,6 +44,7 @@ export function runBacktest({
   minNotionalUsdt=10,
   lotStep=1e-6,
   params=null,
+  manifestPath=null,
   maxContextBars=350
 }){
   if(!strategy||typeof strategy.computeTargetWeights!=="function"){
@@ -56,9 +58,12 @@ export function runBacktest({
   if(!split){
     throw codedError("INVALID_SPLIT",`Unknown split: ${splitName}`);
   }
-  if(splitName==="LOCKED_HOLDOUT"&&!unlockHoldout&&!splitsLock.holdout_unlocked){
-    throw codedError("HOLDOUT_LOCKED",`Split ${splitName} is locked; pass unlockHoldout=true to override`);
-  }
+  verifySplitGuard({
+    splitsLock,
+    queryEndMs:split.end_ms-1,
+    unlockHoldout,
+    manifestPath
+  });
   if(mode!==BACKTEST_MODES.SPOT_LONG_ONLY&&mode!==BACKTEST_MODES.RESEARCH_ONLY_PERP_1X){
     throw codedError("INVALID_MODE",`Unsupported backtest mode: ${mode}`);
   }
@@ -311,42 +316,33 @@ export function runBacktest({
       }
     }
 
-    // Check delisting / migration forced exit at bar tClose.
+    // Check point-in-time month-transition delisting / migration forced exit at bar tClose (zero t+1 peeking).
     const nextOpenMs=tOpen+intervalMs;
     const nextMonth=monthKey(nextOpenMs);
-    const currStatusMap=universeByMonth.get(asOfMonth)?.statusBySymbol;
-    const nextStatusMap=universeByMonth.get(nextMonth)?.statusBySymbol;
-
-    for(const [sym,qty] of [...qtyBySymbol.entries()]){
-      if(qty===0)continue;
-      const bar=barsBySymbol.get(sym)?.get(tOpen);
-      if(!bar)continue;
-      const symBars=sortedBarsBySymbol.get(sym)||[];
-      const isLastBar=i<decisionTimes.length-1&&symBars.length>0&&symBars[symBars.length-1].open_time_ms===tOpen&&nextOpenMs<split.end_ms;
-      const currStatus=currStatusMap?.get(sym);
-      const nextStatus=nextStatusMap?.get(sym);
-      const nextMissing=i<decisionTimes.length-1&&!barsBySymbol.get(sym)?.has(nextOpenMs);
-      const isTransitioningOut=(
-        (nextMonth!==asOfMonth&&(nextStatus==="DELISTED"||nextStatus==="MIGRATED"))||
-        currStatus==="DELISTED"||
-        currStatus==="MIGRATED"
-      );
-
-      if(isLastBar||(isTransitioningOut&&(nextMonth!==asOfMonth||nextMissing))){
-        const exitBase=isPerp?bar.perp_close:bar.spot_close;
-        if(Number.isFinite(exitBase)&&exitBase>0){
-          const exitSlipBps=slippageBps+50;
-          const exitFill=qty>0
-            ?exitBase*(1-exitSlipBps/10000)
-            :exitBase*(1+exitSlipBps/10000);
-          applyTrade({
-            symbol:sym,
-            deltaQty:-qty,
-            fillPrice:exitFill,
-            basePrice:exitBase,
-            timestampMs:tClose,
-            reason:"DELIST_OR_MIGRATE_EXIT"
-          });
+    if(nextMonth!==asOfMonth){
+      const currStatusMap=universeByMonth.get(asOfMonth)?.statusBySymbol;
+      const nextStatusMap=universeByMonth.get(nextMonth)?.statusBySymbol;
+      for(const [sym,qty] of [...qtyBySymbol.entries()]){
+        if(qty===0)continue;
+        const currStatus=currStatusMap?.get(sym);
+        const nextStatus=nextStatusMap?.get(sym);
+        if(nextStatus==="DELISTED"||nextStatus==="MIGRATED"||currStatus==="DELISTED"||currStatus==="MIGRATED"){
+          const bar=barsBySymbol.get(sym)?.get(tOpen);
+          const exitBase=bar?(isPerp?bar.perp_close:bar.spot_close):lastPriceBySymbol.get(sym);
+          if(Number.isFinite(exitBase)&&exitBase>0){
+            const exitSlipBps=slippageBps+50;
+            const exitFill=qty>0
+              ?exitBase*(1-exitSlipBps/10000)
+              :exitBase*(1+exitSlipBps/10000);
+            applyTrade({
+              symbol:sym,
+              deltaQty:-qty,
+              fillPrice:exitFill,
+              basePrice:exitBase,
+              timestampMs:tClose,
+              reason:"DELIST_OR_MIGRATE_EXIT"
+            });
+          }
         }
       }
     }

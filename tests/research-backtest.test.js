@@ -10,6 +10,7 @@ import {runBacktest} from "../research/backtest/engine.js";
 import {evaluateTournamentGate} from "../research/backtest/gate.js";
 import {computeMetrics} from "../research/backtest/metrics.js";
 import {runGoldenParityCheck} from "../research/backtest/parity.js";
+import {computeZScore} from "../research/backtest/strategies/indicators.js";
 import {ALL_STRATEGIES,CANDIDATE_STRATEGIES} from "../research/backtest/strategies/index.js";
 
 const SPLITS_LOCK=JSON.parse(readFileSync(new URL("../research/data-lake/splits.lock.json",import.meta.url),"utf8"));
@@ -359,7 +360,7 @@ test("6. All 4 candidate strategies + 3 benchmarks satisfy contract.js and pass 
   }
 });
 
-test("7. LOCKED_HOLDOUT throws HOLDOUT_LOCKED unless explicitly unlocked",()=>{
+test("7. LOCKED_HOLDOUT and overlapping splits throw HOLDOUT_LOCKED unless explicitly unlocked",()=>{
   const {panel,universe}=makeSyntheticSeries(10);
   assert.throws(
     ()=>runBacktest({
@@ -368,6 +369,27 @@ test("7. LOCKED_HOLDOUT throws HOLDOUT_LOCKED unless explicitly unlocked",()=>{
       universeRows:universe,
       splitsLock:SPLITS_LOCK,
       splitName:"LOCKED_HOLDOUT"
+    }),
+    err=>err.code==="HOLDOUT_LOCKED"
+  );
+  // Overlapping VALIDATION split touching LOCKED_HOLDOUT.start_ms must also throw HOLDOUT_LOCKED
+  const overlappingSplits={
+    ...SPLITS_LOCK,
+    splits:{
+      ...SPLITS_LOCK.splits,
+      VALIDATION:{
+        ...SPLITS_LOCK.splits.VALIDATION,
+        end_ms:SPLITS_LOCK.splits.LOCKED_HOLDOUT.start_ms+H4_MS
+      }
+    }
+  };
+  assert.throws(
+    ()=>runBacktest({
+      strategy:ALL_STRATEGIES[0],
+      panelRows:panel,
+      universeRows:universe,
+      splitsLock:overlappingSplits,
+      splitName:"VALIDATION"
     }),
     err=>err.code==="HOLDOUT_LOCKED"
   );
@@ -437,4 +459,44 @@ test("8. gate.js returns NO_GO on overfit single-peak (failed plateau) and GO on
   });
   assert.equal(goVerdict.verdict,"GO");
   assert.deepEqual(goVerdict.failedCriteria,[]);
+
+  const missingVerdict=evaluateTournamentGate({candidate1000:null,candidate30:null,btcBenchmark1000:null});
+  assert.equal(missingVerdict.verdict,"NO_GO");
+  assert.equal(missingVerdict.summary.totalCriteria,13);
+});
+
+test("9. Zero t+1 existence peeking on held symbol & trailing null z-score safety",()=>{
+  // Zero t+1 existence peeking: dropping t2 bar of held ETHUSDT must NOT trigger fake delisting at t1 close
+  const valStart=SPLITS_LOCK.splits.VALIDATION.start_ms;
+  const t0=valStart;
+  const t1=t0+H4_MS;
+  const t2=t0+2*H4_MS;
+  const uni=makeUniverse(t0,t2,["BTCUSDT","ETHUSDT"]);
+  const buyEth={id:"buy_eth",computeTargetWeights(){return {ETHUSDT:0.5};}};
+
+  const fullPanel=[
+    makeBar("BTCUSDT",t0,40000),makeBar("ETHUSDT",t0,100),
+    makeBar("BTCUSDT",t1,40000),makeBar("ETHUSDT",t1,100),
+    makeBar("BTCUSDT",t2,40000),makeBar("ETHUSDT",t2,100)
+  ];
+  const missingT2EthPanel=fullPanel.filter(b=>!(b.symbol==="ETHUSDT"&&b.open_time_ms===t2));
+
+  const resFull=runBacktest({strategy:buyEth,panelRows:fullPanel,universeRows:uni,splitsLock:SPLITS_LOCK,splitName:"VALIDATION"});
+  const resMissing=runBacktest({strategy:buyEth,panelRows:missingT2EthPanel,universeRows:uni,splitsLock:SPLITS_LOCK,splitName:"VALIDATION"});
+
+  // Equity at t1 close MUST be identical because t1 cannot peek whether t2 ETHUSDT bar exists
+  assert.equal(resFull.equityCurve[1].equity,resMissing.equityCurve[1].equity);
+  assert.equal(resMissing.trades.filter(t=>t.reason==="DELIST_OR_MIGRATE_EXIT").length,0);
+
+  // Trailing null z-score must return null and never reuse stale older values
+  const staleSeries=[1,2,3,4,5,6,7,8,9,10,50];
+  assert.ok(computeZScore(staleSeries,30,10)>1);
+  assert.equal(computeZScore([...staleSeries,null],30,10),null);
+
+  // funding_oi_crowding_filter must NOT block a normal-funding breakout when OI is null
+  const crowding=CANDIDATE_STRATEGIES.find(s=>s.id==="funding_oi_crowding_filter");
+  const {panel,universe}=makeSyntheticSeries(100);
+  const nullOiPanel=panel.map(b=>b.symbol==="ETHUSDT"?{...b,sum_open_interest_value:null,sum_open_interest:null,funding_rate:0.0001}:b);
+  const oiRes=runBacktest({strategy:crowding,panelRows:nullOiPanel,universeRows:universe,splitsLock:SPLITS_LOCK,splitName:"VALIDATION"});
+  assert.ok(oiRes.trades.length>0,"Should still trade trends when OI is null and funding is not extreme");
 });

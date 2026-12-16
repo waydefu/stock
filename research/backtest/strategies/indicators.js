@@ -78,12 +78,14 @@ export function computeRealizedVol(closes,window=20){
 }
 
 export function computeZScore(values,window=30,minSamples=10){
-  const valid=(values||[]).filter(v=>typeof v==="number"&&Number.isFinite(v));
-  const slice=valid.slice(-window);
+  if(!Array.isArray(values)||values.length===0)return null;
+  const current=values[values.length-1];
+  if(typeof current!=="number"||!Number.isFinite(current))return null;
+  const slice=values.slice(-window).filter(v=>typeof v==="number"&&Number.isFinite(v));
   if(slice.length<minSamples)return null;
   const mean=slice.reduce((a,b)=>a+b,0)/slice.length;
   const variance=slice.reduce((acc,v)=>acc+(v-mean)*(v-mean),0)/(slice.length-1);
   const std=Math.sqrt(variance);
   if(!(std>0))return null;
-  return (slice[slice.length-1]-mean)/std;
+  return (current-mean)/std;
 }

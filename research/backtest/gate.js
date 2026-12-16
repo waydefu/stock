@@ -32,7 +32,7 @@ export function evaluateTournamentGate({
       verdict:"NO_GO",
       failedCriteria:["MISSING_RUN_RESULTS"],
       thresholds:GO_THRESHOLDS,
-      summary:{passedCriteria:0,totalCriteria:11}
+      summary:{passedCriteria:0,totalCriteria:13}
     };
   }
 

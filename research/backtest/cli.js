@@ -1,4 +1,4 @@
-import {mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {existsSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {runDuckdbSql,verifySplitGuard} from "../data-lake/lake.js";
@@ -154,13 +154,17 @@ function main(){
     ?String(flags["splits-list"]||flags.splits_list).split(",").map(s=>s.trim()).filter(Boolean)
     :["TRAIN","VALIDATION"];
 
+  const manifestCandidate=join(dirname(dbPath),"manifest.json");
+  const manifestPath=(existsSync(manifestCandidate)||splitsLock.manifest_sha256)?manifestCandidate:null;
+
   for(const splitName of requestedSplits){
     const split=splitsLock.splits[splitName];
     if(!split)throw new Error(`INVALID_SPLIT: ${splitName}`);
     verifySplitGuard({
       splitsLock,
       queryEndMs:split.end_ms-1,
-      unlockHoldout
+      unlockHoldout,
+      manifestPath
     });
   }
 

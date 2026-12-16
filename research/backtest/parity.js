@@ -1,3 +1,4 @@
+import {verifySplitGuard} from "../data-lake/lake.js";
 import {BACKTEST_MODES,buildContext,deepFreeze,validateTargetWeights} from "./contract.js";
 import {runBacktest} from "./engine.js";
 
@@ -35,11 +36,11 @@ export function runGoldenParityCheck({
 }){
   const split=splitsLock?.splits?.[splitName];
   if(!split)throw new Error(`INVALID_SPLIT: ${splitName}`);
-  if(splitName==="LOCKED_HOLDOUT"&&!unlockHoldout&&!splitsLock.holdout_unlocked){
-    const err=new Error(`HOLDOUT_LOCKED: ${splitName}`);
-    err.code="HOLDOUT_LOCKED";
-    throw err;
-  }
+  verifySplitGuard({
+    splitsLock,
+    queryEndMs:split.end_ms-1,
+    unlockHoldout
+  });
   const intervalMs=INTERVAL_MS[interval];
   const isPerp=mode===BACKTEST_MODES.RESEARCH_ONLY_PERP_1X;
 
@@ -123,6 +124,7 @@ export function runGoldenParityCheck({
   const refLastPrice=new Map();
   let pending=null;
   let weightMismatches=0;
+  let maxEquityDiffBps=0;
   let targetCursor=0;
 
   const floorLot=q=>q<=0?0:Math.floor(q/lotStep+1e-12)*lotStep;
@@ -209,24 +211,21 @@ export function runGoldenParityCheck({
 
     const nextOpen=tOpen+intervalMs;
     const nextMonth=mKey(nextOpen);
-    for(const [s,q] of [...refQty.entries()]){
-      if(q===0)continue;
-      const b=bySymbol.get(s)?.get(tOpen);
-      if(!b)continue;
-      const sb=sortedBySymbol.get(s)||[];
-      const isLast=i<keptTimes.length-1&&sb.length>0&&sb[sb.length-1].open_time_ms===tOpen&&nextOpen<cutoffEndMs;
-      const cs=uniMap.get(month)?.statusBySymbol.get(s);
-      const ns=uniMap.get(nextMonth)?.statusBySymbol.get(s);
-      const nm=i<keptTimes.length-1&&!bySymbol.get(s)?.has(nextOpen);
-      const trans=(nextMonth!==month&&(ns==="DELISTED"||ns==="MIGRATED"))||cs==="DELISTED"||cs==="MIGRATED";
-      if(isLast||(trans&&(nextMonth!==month||nm))){
-        const eb=isPerp?b.perp_close:b.spot_close;
-        if(Number.isFinite(eb)&&eb>0){
-          const ef=q>0?eb*(1-(slippageBps+50)/10000):eb*(1+(slippageBps+50)/10000);
-          const fee=Math.abs(q)*ef*(feeBps/10000);
-          refCash-=-q*ef+fee;
-          refFeesPaid+=fee;
-          refQty.delete(s);
+    if(nextMonth!==month){
+      for(const [s,q] of [...refQty.entries()]){
+        if(q===0)continue;
+        const cs=uniMap.get(month)?.statusBySymbol.get(s);
+        const ns=uniMap.get(nextMonth)?.statusBySymbol.get(s);
+        if(ns==="DELISTED"||ns==="MIGRATED"||cs==="DELISTED"||cs==="MIGRATED"){
+          const b=bySymbol.get(s)?.get(tOpen);
+          const eb=b?(isPerp?b.perp_close:b.spot_close):refLastPrice.get(s);
+          if(Number.isFinite(eb)&&eb>0){
+            const ef=q>0?eb*(1-(slippageBps+50)/10000):eb*(1+(slippageBps+50)/10000);
+            const fee=Math.abs(q)*ef*(feeBps/10000);
+            refCash-=-q*ef+fee;
+            refFeesPaid+=fee;
+            refQty.delete(s);
+          }
         }
       }
     }
@@ -234,6 +233,11 @@ export function runGoldenParityCheck({
     let eqClose=refCash;
     for(const [s,q] of refQty.entries()){
       eqClose+=q*(refLastPrice.get(s)??0);
+    }
+    const engBarEquity=engineRes.equityCurve[i]?.equity;
+    if(Number.isFinite(engBarEquity)&&initialCapital>0){
+      const barDiffBps=(Math.abs(eqClose-engBarEquity)/initialCapital)*10000;
+      if(barDiffBps>maxEquityDiffBps)maxEquityDiffBps=barDiffBps;
     }
 
     if(i<keptTimes.length-1){
@@ -282,15 +286,15 @@ export function runGoldenParityCheck({
     :initialCapital;
   const engFeesPaid=engineRes.trades.reduce((acc,t)=>acc+t.fee,0);
 
-  const equityDiffBps=initialCapital>0?(Math.abs(refFinalEquity-engFinalEquity)/initialCapital)*10000:0;
   const feeDiffBps=initialCapital>0?(Math.abs(refFeesPaid-engFeesPaid)/initialCapital)*10000:0;
-  const maxDiffBps=Math.max(equityDiffBps,feeDiffBps);
+  const maxDiffBps=Math.max(maxEquityDiffBps,feeDiffBps);
 
   return {
     passed:weightMismatches===0&&maxDiffBps<=1,
     barsChecked:keptTimes.length,
     weightMismatches,
-    equityDiffBps,
+    maxEquityDiffBps,
+    equityDiffBps:maxEquityDiffBps,
     feeDiffBps,
     maxDiffBps,
     engineFinalEquity:engFinalEquity,
