@@ -369,7 +369,8 @@ test("9. 3-way split lockfile guard rejects HOLDOUT_LOCKED and manifest SHA mism
 
 test("10. URL & symbol allowlist rejects path traversal and non-Binance hosts",()=>{
   assert.equal(validateSymbol("BTCUSDT"),"BTCUSDT");
-  for(const badSym of ["../BTCUSDT","BTC/USDT","BTCUSDT?x=1","btcusdt","A"]){
+  assert.equal(validateSymbol("SUSDT"),"SUSDT");
+  for(const badSym of ["../BTCUSDT","BTC/USDT","BTCUSDT?x=1","btcusdt","USDT","A"]){
     assert.throws(()=>validateSymbol(badSym),err=>err.code==="INVALID_SYMBOL");
   }
 

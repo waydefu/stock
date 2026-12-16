@@ -4,7 +4,7 @@ import {dirname,join,resolve} from "node:path";
 import {verifyChecksum} from "./zip.js";
 
 const DEFAULT_CONCURRENCY=6;
-const SYMBOL_RE=/^[A-Z0-9]{2,20}USDT$/;
+const SYMBOL_RE=/^[A-Z0-9]{1,20}USDT$/;
 const MONTH_RE=/^\d{4}-\d{2}$/;
 const DAY_RE=/^\d{4}-\d{2}-\d{2}$/;
 
