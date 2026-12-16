@@ -5,12 +5,15 @@ import {join} from "node:path";
 import {WEB_ASSETS} from "../scripts/stage-web.js";
 
 const FORBIDDEN_PATTERNS=[
-  {pattern:/archive\/stock-v1/,reason:"Forbidden reference to archive/stock-v1"},
-  {pattern:/\bprocess\.env\b/,reason:"Forbidden process.env access"},
+  {pattern:/archive[/\\]stock-v1/,reason:"Forbidden reference to archive/stock-v1"},
+  {pattern:/\b(?:process\.env|os\.environ|getenv\s*\()/,reason:"Forbidden environment secret access"},
   {pattern:/\b(?:eval\s*\(|new\s+Function\b)/,reason:"Forbidden dynamic code execution"},
   {pattern:/\/api\/v3\/order|\/fapi\/v1\/order|\/sapi\//,reason:"Forbidden live order/account API endpoint"},
   {pattern:/X-MBX-APIKEY/i,reason:"Forbidden secret-like API key header"}
 ];
+
+const JS_EXT=/\.[cm]?js$/;
+const RESEARCH_SOURCE_EXT=/\.(?:[cm]?js|sql|py|sh|ts|json)$/;
 
 export function validateResearchSource(path,source){
   for(const {pattern,reason} of FORBIDDEN_PATTERNS){
@@ -26,7 +29,7 @@ export function assertNoResearchImport(path,source){
   );
 }
 
-function listJsFiles(root,{skipDirs=[]}={}){
+export function listFilesByExt(root,{skipDirs=[],ext=JS_EXT}={}){
   if(!existsSync(root))return [];
   const results=[];
   function walk(dir){
@@ -36,7 +39,7 @@ function listJsFiles(root,{skipDirs=[]}={}){
       if(entry.isDirectory()){
         if(skipDirs.includes(norm))continue;
         walk(full);
-      }else if(entry.isFile()&&/\.[cm]?js$/.test(entry.name)){
+      }else if(entry.isFile()&&ext.test(entry.name)){
         results.push(norm);
       }
     }
@@ -48,7 +51,7 @@ function listJsFiles(root,{skipDirs=[]}={}){
 test("research/ is excluded from WEB_ASSETS and never imported by js/ or server/",()=>{
   assert.ok(WEB_ASSETS.every(p=>!p.startsWith("research/")&&!p.includes("/research/")));
   for(const dir of ["js","server"]){
-    for(const file of listJsFiles(dir)){
+    for(const file of listFilesByExt(dir)){
       assertNoResearchImport(file,readFileSync(file,"utf8"));
     }
   }
@@ -65,27 +68,34 @@ test("assertNoResearchImport rejects side-effect, named, and dynamic research im
   }
 });
 
-test("all existing research/**/*.js files (excluding research/data/) pass redline validator",()=>{
-  const files=listJsFiles("research",{skipDirs:["research/data"]});
+test("all existing research source/SQL/config files (excluding research/data/) pass redline validator",()=>{
+  const files=listFilesByExt("research",{skipDirs:["research/data"],ext:RESEARCH_SOURCE_EXT});
   for(const file of files){
     validateResearchSource(file,readFileSync(file,"utf8"));
   }
 });
 
-test("research redline validator rejects forbidden patterns",()=>{
+test("research redline validator rejects forbidden patterns in JS and SQL",()=>{
   const badSnippets=[
-    "const k = process.env.BINANCE_API_KEY;",
-    "fetch('/api/v3/order', { method: 'POST' });",
-    "fetch('/fapi/v1/order');",
-    "fetch('/sapi/v1/capital/config/getall');",
-    "eval('1');",
-    "new Function('return 1')();",
-    "import x from '../archive/stock-v1/foo.js';",
-    "const headers = { 'X-MBX-APIKEY': 'abc' };"
+    ["research/bad.js","const k = process.env.BINANCE_API_KEY;"],
+    ["research/bad.js","fetch('/api/v3/order', { method: 'POST' });"],
+    ["research/bad.js","fetch('/fapi/v1/order');"],
+    ["research/bad.js","fetch('/sapi/v1/capital/config/getall');"],
+    ["research/bad.js","eval('1');"],
+    ["research/bad.js","new Function('return 1')();"],
+    ["research/bad.js","import x from '../archive/stock-v1/foo.js';"],
+    ["research/bad.js","const headers = { 'X-MBX-APIKEY': 'abc' };"],
+    ["research/bad.sql","SELECT * FROM read_csv('archive/stock-v1/review-fixture.csv');"],
+    ["research/bad.sql","SELECT getenv('BINANCE_API_KEY');"],
+    ["research/bad.py","import os; k = os.environ['SECRET']"]
   ];
-  for(const snippet of badSnippets){
-    assert.throws(()=>validateResearchSource("research/bad.js",snippet),`Expected failure for: ${snippet}`);
+  for(const [path,snippet] of badSnippets){
+    assert.throws(()=>validateResearchSource(path,snippet),`Expected failure for: ${path} -> ${snippet}`);
   }
+  // Allowed DuckDB SQL reading research/data/ passes cleanly
+  validateResearchSource("research/ok.sql","SELECT * FROM read_csv('research/data/sample.csv');");
+  assert.ok(RESEARCH_SOURCE_EXT.test("query.sql"));
+  assert.ok(!RESEARCH_SOURCE_EXT.test("README.md"));
 });
 
 test(".gitignore excludes research data and analytical artifacts",()=>{
@@ -107,6 +117,7 @@ test("native.yml retains workflow_dispatch and enforces frontend/native path fil
     "index.html",
     "package.json",
     "package-lock.json",
+    ".gitattributes",
     "scripts/module-contract.js",
     ".github/workflows/native.yml"
   ];

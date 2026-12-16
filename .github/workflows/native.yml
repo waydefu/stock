@@ -10,6 +10,7 @@ on:
       - src-tauri/**
       - package.json
       - package-lock.json
+      - .gitattributes
       - scripts/stage-web.js
       - scripts/module-contract.js
       - scripts/check-packaging.js
@@ -27,6 +28,7 @@ on:
       - src-tauri/**
       - package.json
       - package-lock.json
+      - .gitattributes
       - scripts/stage-web.js
       - scripts/module-contract.js
       - scripts/check-packaging.js
