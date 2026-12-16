@@ -3,7 +3,7 @@
 Web（Pages）、Windows x64（portable EXE、NSIS setup EXE）、Android ARM64（debug APK）使用同一份 stage:web 白名單輸出 dist/，不打包 archive、tests、docs、配置秘密或交易權限。Tauri 2 容器無 plugin、invoke handler、外部頁面、網路連線能力配置；本版只展示離線 PAPER/OFF。
 
 ## Actions
-- PR 與 main push 僅於前端、Tauri、打包腳本或 npm／lock 設定變更時自動執行 Native packages（ADR 0007 路徑過濾；純 `research/` 或後端變更略過原生建置，並保留 `workflow_dispatch` 手動觸發）；兩平台獨立 runner，失敗不吞掉。Actions artifacts 保留 14 日，含原始建置解析的 npm/Cargo lock 與 SHA256SUMS。
+- PR 與 main push 採 fail-closed `paths-ignore`（ADR 0007）：僅在全部變更皆落於隔離的 `research/**`、`docs/**`、`skills/**`、`tests/research-*.test.js` 時略過 Native packages，其餘任何程式碼、打包腳本或根設定變更皆自動執行，並保留 `workflow_dispatch` 手動觸發；兩平台獨立 runner，失敗不吞掉。Actions artifacts 保留 14 日，含原始建置解析的 npm/Cargo lock 與 SHA256SUMS。
 - Windows x64 目標 MSVC，EXE 未做 Authenticode 簽章；安裝器需 WebView2。Android aarch64-linux-android 目標，APK debug key 由建置環境產生，apksigner 及 ELF ABI 路徑檢查，不代表實機啟動。不同 debug key 可能無法覆蓋安裝。
 - 自動 tag 發布暫停：Native workflow 僅唯讀建置及上傳 preview artifacts，無 contents:write。待可信發布工作、tag 保護、完整鎖定、簽章與真機證據後另案恢復；Web 仍由 Pages workflow 自動部署。
 - npm lock 已從兩平台相同解析結果固定，native CI 使用 npm ci。Cargo 已匯入 ADR 0003 的完整已驗證 lockfile，固定 LF，使用 cargo metadata --locked 與 Tauri runner --locked，並保留 SHA-256 前後檢查；同提交原生 CI 尚待驗證。正式發布前仍須 Gradle 依賴鎖與驗證、固定工具鏈、SBOM、簽章及真機測試。
