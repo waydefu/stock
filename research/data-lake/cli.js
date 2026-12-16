@@ -1,0 +1,125 @@
+import {readFileSync,writeFileSync} from "node:fs";
+import {join,resolve} from "node:path";
+import {fileURLToPath} from "node:url";
+import {fetchDataLake} from "./fetch.js";
+import {generateQualityReport,ingestDataLake,verifySplitGuard} from "./lake.js";
+
+const HERE=fileURLToPath(new URL(".",import.meta.url));
+const RESEARCH_ROOT=resolve(HERE,"..");
+const DEFAULT_DATA_DIR=join(RESEARCH_ROOT,"data");
+
+function parseArgs(argv){
+  const [command,...rest]=argv;
+  const flags={};
+  for(let i=0;i<rest.length;i++){
+    const token=rest[i];
+    if(!token.startsWith("--"))continue;
+    const eq=token.indexOf("=");
+    if(eq!==-1){
+      flags[token.slice(2,eq)]=token.slice(eq+1);
+      continue;
+    }
+    const key=token.slice(2);
+    const next=rest[i+1];
+    if(!next||next.startsWith("--")){
+      flags[key]=true;
+    }else{
+      flags[key]=next;
+      i+=1;
+    }
+  }
+  return {command,flags};
+}
+
+function splitCsvFlag(value){
+  if(!value||value===true)return [];
+  return String(value).split(",").map(s=>s.trim()).filter(Boolean);
+}
+
+function loadJson(path){
+  return JSON.parse(readFileSync(path,"utf8"));
+}
+
+async function main(){
+  const {command,flags}=parseArgs(process.argv.slice(2));
+  const config=loadJson(join(HERE,"config.json"));
+  const splitsPath=join(HERE,"splits.lock.json");
+  const splitsLock=loadJson(splitsPath);
+  const dataDir=flags["data-dir"]?resolve(flags["data-dir"]):DEFAULT_DATA_DIR;
+  const dbPath=flags.db?resolve(flags.db):join(dataDir,"lake.duckdb");
+
+  if(command==="fetch"){
+    const symbols=splitCsvFlag(flags.symbols);
+    const intervals=splitCsvFlag(flags.intervals);
+    const metricsSymbols=splitCsvFlag(flags["metrics-symbols"]);
+    const result=await fetchDataLake({
+      config,
+      dataDir,
+      symbols:symbols.length>0?symbols:config.symbols,
+      intervals:intervals.length>0?intervals:config.intervals,
+      fromMonth:flags.from||config.date_window.start_month,
+      toMonth:flags.to||config.date_window.end_month,
+      skipMetrics:Boolean(flags["skip-metrics"]),
+      metricsSymbols,
+      metricsFrom:flags["metrics-from"]||null,
+      metricsTo:flags["metrics-to"]||null,
+      metricsDays:flags["metrics-days"]?Number(flags["metrics-days"]):null,
+      concurrency:flags.concurrency?Number(flags.concurrency):6
+    });
+    console.log(JSON.stringify({
+      command:"fetch",
+      manifestPath:result.manifestPath,
+      manifestSha256:result.manifestSha256,
+      counts:result.manifest.counts
+    },null,2));
+    return;
+  }
+
+  if(command==="ingest"){
+    const result=ingestDataLake({
+      config,
+      dataDir,
+      dbPath
+    });
+    console.log(JSON.stringify({command:"ingest",...result},null,2));
+    return;
+  }
+
+  if(command==="verify-split"){
+    const manifestPath=join(dataDir,"manifest.json");
+    let queryEndMs=NaN;
+    if(flags["query-end"]!==undefined){
+      queryEndMs=Date.parse(String(flags["query-end"]));
+      if(!Number.isFinite(queryEndMs)){
+        throw new Error(`INVALID_DATE: Invalid --query-end timestamp: ${flags["query-end"]}`);
+      }
+    }
+    const res=verifySplitGuard({
+      splitsLock,
+      queryEndMs,
+      unlockHoldout:Boolean(flags["unlock-holdout"]),
+      manifestPath
+    });
+    if(flags["lock-manifest"]&&res.manifestSha256){
+      const updated={...splitsLock,manifest_sha256:res.manifestSha256};
+      writeFileSync(splitsPath,JSON.stringify(updated,null,2)+"\n","utf8");
+    }
+    console.log(JSON.stringify({command:"verify-split",...res},null,2));
+    return;
+  }
+
+  if(command==="report"){
+    const outPath=flags.out?resolve(flags.out):join(HERE,"DATA_QUALITY_REPORT.md");
+    const report=generateQualityReport({dbPath,outPath});
+    console.log(JSON.stringify({command:"report",outPath,...report},null,2));
+    return;
+  }
+
+  console.error("Usage: node research/data-lake/cli.js <fetch|ingest|verify-split|report> [options]");
+  process.exitCode=1;
+}
+
+main().catch(err=>{
+  console.error(err.message);
+  process.exitCode=1;
+});

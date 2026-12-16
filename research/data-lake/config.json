@@ -1,0 +1,90 @@
+{
+  "allowed_origins": [
+    "https://data.binance.vision",
+    "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+  ],
+  "intervals": ["4h", "1d"],
+  "date_window": {
+    "start_month": "2022-01",
+    "end_month": "2026-11"
+  },
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "AVAXUSDT",
+    "LINKUSDT",
+    "DOTUSDT",
+    "TRXUSDT",
+    "LTCUSDT",
+    "ATOMUSDT",
+    "UNIUSDT",
+    "NEARUSDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "OPUSDT",
+    "SUIUSDT",
+    "AAVEUSDT",
+    "MATICUSDT",
+    "POLUSDT",
+    "FTMUSDT",
+    "SUSDT",
+    "EOSUSDT",
+    "LUNAUSDT",
+    "FTTUSDT"
+  ],
+  "symbol_lifecycle": {
+    "MATICUSDT": {
+      "status": "MIGRATED",
+      "migrated_to": "POLUSDT",
+      "effective_month": "2024-09",
+      "note": "Migrated from MATICUSDT to POLUSDT in 2024-09"
+    },
+    "POLUSDT": {
+      "status": "ACTIVE",
+      "alias_of": "MATICUSDT",
+      "migrated_from": "MATICUSDT",
+      "effective_month": "2024-09",
+      "note": "Token migration successor of MATICUSDT in 2024-09"
+    },
+    "FTMUSDT": {
+      "status": "MIGRATED",
+      "migrated_to": "SUSDT",
+      "effective_month": "2025-01",
+      "note": "Spot migrated from FTMUSDT to SUSDT in 2025-01"
+    },
+    "SUSDT": {
+      "status": "ACTIVE",
+      "alias_of": "FTMUSDT",
+      "migrated_from": "FTMUSDT",
+      "effective_month": "2025-01",
+      "note": "Token migration successor of FTMUSDT in 2025-01"
+    },
+    "EOSUSDT": {
+      "status": "DELISTED",
+      "delisted_month": "2025-05",
+      "note": "Delisted in 2025-05"
+    },
+    "LUNAUSDT": {
+      "status": "PERP_DELISTED_SPOT_RELAUNCH",
+      "perp_delisted_month": "2022-05",
+      "note": "Perp delisted in 2022-05; spot crashed and relaunched"
+    },
+    "FTTUSDT": {
+      "status": "COLLAPSED",
+      "event_month": "2022-11",
+      "note": "Nov 2022 FTX collapse"
+    }
+  },
+  "universe_rules": {
+    "min_listed_days": 90,
+    "trailing_days": 30,
+    "min_trailing_30d_quote_vol_usdt": 100000000,
+    "top_n": 15,
+    "min_days_present": 20
+  }
+}

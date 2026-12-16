@@ -1,0 +1,351 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {
+  buildSingleEntryZip,
+  extractSingleFileZip,
+  verifyChecksum
+} from "../research/data-lake/zip.js";
+import {
+  INTERVAL_MS,
+  normalizeVisionTimestamp,
+  parseFundingCsv,
+  parseKlinesCsv,
+  parseMetricsCsv
+} from "../research/data-lake/csv.js";
+import {
+  assertAllowedOriginUrl,
+  buildVisionArtifactSpec,
+  validateSymbol
+} from "../research/data-lake/fetch.js";
+import {
+  computeUniverseMembership,
+  ingestDataLake,
+  resolveDuckdbBin,
+  runDuckdbSql,
+  verifySplitGuard
+} from "../research/data-lake/lake.js";
+
+const CONFIG=JSON.parse(readFileSync(new URL("../research/data-lake/config.json",import.meta.url),"utf8"));
+const SPLITS_LOCK=JSON.parse(readFileSync(new URL("../research/data-lake/splits.lock.json",import.meta.url),"utf8"));
+
+let hasDuckdb=true;
+try{
+  resolveDuckdbBin();
+}catch{
+  hasDuckdb=false;
+}
+
+test("1. ZIP + .CHECKSUM SHA-256 pass, tamper INVALID_CHECKSUM, and CORRUPT_ARCHIVE",()=>{
+  const csv="1704067200000,100,105,99,104,10,1704081599999,1020,50,5,510,0\n";
+  const zip=buildSingleEntryZip("BTCUSDT-4h-2024-01.csv",csv);
+  const sha=createHash("sha256").update(zip).digest("hex");
+  const checksumText=`${sha}  BTCUSDT-4h-2024-01.zip\n`;
+
+  assert.equal(verifyChecksum(zip,checksumText,"BTCUSDT-4h-2024-01.zip"),sha);
+  const extracted=extractSingleFileZip(zip);
+  assert.equal(extracted.filename,"BTCUSDT-4h-2024-01.csv");
+  assert.equal(extracted.content.toString("utf8"),csv);
+
+  // Tamper ZIP payload -> INVALID_CHECKSUM
+  const tampered=Buffer.from(zip);
+  tampered[tampered.length-1]^=0xff;
+  assert.throws(()=>verifyChecksum(tampered,checksumText,"BTCUSDT-4h-2024-01.zip"),err=>err.code==="INVALID_CHECKSUM");
+
+  // Corrupt ZIP -> CORRUPT_ARCHIVE
+  assert.throws(()=>extractSingleFileZip(Buffer.from("not a zip")),err=>err.code==="CORRUPT_ARCHIVE");
+  const badCrc=Buffer.from(zip);
+  const cdOffset=badCrc.readUInt32LE(badCrc.length-22+16);
+  badCrc.writeUInt32LE(0xdeadbeef,cdOffset+16);
+  assert.throws(()=>extractSingleFileZip(badCrc),err=>err.code==="CORRUPT_ARCHIVE");
+
+  // Path traversal rejected during build or extract
+  assert.throws(()=>buildSingleEntryZip("../evil.csv",csv),err=>err.code==="CORRUPT_ARCHIVE");
+});
+
+test("2. Spot 2025-01+ ms and us timestamp normalization + invalid timestamp rejection",()=>{
+  // 13-digit ms
+  const msNorm=normalizeVisionTimestamp("1704067200000","1704081599999",INTERVAL_MS["4h"]);
+  assert.deepEqual(msNorm,{openTimeMs:1704067200000,closeTimeMs:1704081599999});
+
+  // 16-digit us (2025-01+)
+  const usNorm=normalizeVisionTimestamp("1793491200000000","1793505599999999",INTERVAL_MS["4h"]);
+  assert.deepEqual(usNorm,{openTimeMs:1793491200000,closeTimeMs:1793505599999});
+
+  // 10-digit sec, 19-digit ns, misaligned us, mismatched lengths
+  assert.throws(()=>normalizeVisionTimestamp("1704067200","1704081599",INTERVAL_MS["4h"]),err=>err.code==="INVALID_TIMESTAMP");
+  assert.throws(()=>normalizeVisionTimestamp("1704067200000000000","1704081599999999999",INTERVAL_MS["4h"]),err=>err.code==="INVALID_TIMESTAMP");
+  assert.throws(()=>normalizeVisionTimestamp("1793491200000001","1793505599999999",INTERVAL_MS["4h"]),err=>err.code==="INVALID_TIMESTAMP");
+  assert.throws(()=>normalizeVisionTimestamp("1793491200000000","1793505599999998",INTERVAL_MS["4h"]),err=>err.code==="INVALID_TIMESTAMP");
+  assert.throws(()=>normalizeVisionTimestamp("1704067200000","1793505599999999",INTERVAL_MS["4h"]),err=>err.code==="INVALID_TIMESTAMP");
+});
+
+test("3. Header vs headerless parsing + UNEXPECTED_HEADER",()=>{
+  const spotHeader="open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore\n";
+  const row="1704067200000,100,105,99,104,10,1704081599999,1020,50,5,510,0\n";
+
+  // Spot must be headerless
+  assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:spotHeader+row}),err=>err.code==="UNEXPECTED_HEADER");
+  const spotOk=parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:row});
+  assert.equal(spotOk.rows.length,1);
+
+  // Perp must include exact header
+  assert.throws(()=>parseKlinesCsv({kind:"perp",symbol:"BTCUSDT",interval:"4h",csvText:row}),err=>err.code==="UNEXPECTED_HEADER");
+  const perpOk=parseKlinesCsv({kind:"perp",symbol:"BTCUSDT",interval:"4h",csvText:spotHeader+row});
+  assert.equal(perpOk.rows.length,1);
+
+  // Funding and metrics headers enforced
+  assert.throws(()=>parseFundingCsv({symbol:"BTCUSDT",csvText:"1704067200000,8,0.0001\n"}),err=>err.code==="UNEXPECTED_HEADER");
+  assert.throws(()=>parseMetricsCsv({symbol:"BTCUSDT",csvText:"2024-01-01 00:00:00,BTCUSDT,1,2,3,4,5,6\n"}),err=>err.code==="UNEXPECTED_HEADER");
+});
+
+test("4. Decimal / OHLC invariants + negative funding rate + nullable metrics",()=>{
+  // low > open violated
+  const badOhlc="1704067200000,100,105,101,104,10,1704081599999,1020,50,5,510,0\n";
+  assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:badOhlc}),err=>err.code==="INVALID_OHLC");
+
+  // taker_buy > total volume violated
+  const badVol="1704067200000,100,105,99,104,10,1704081599999,1020,50,11,510,0\n";
+  assert.throws(()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:badVol}),err=>err.code==="INVALID_VOLUME");
+
+  // Negative funding rate allowed
+  const fundingCsv="calc_time,funding_interval_hours,last_funding_rate\n1704096000003,8,-0.000125\n";
+  const parsedFunding=parseFundingCsv({symbol:"BTCUSDT",csvText:fundingCsv});
+  assert.equal(parsedFunding.rows[0].last_funding_rate,-0.000125);
+
+  // Metrics blank ratios preserved as null + strict UTC parsing
+  const metricsCsv=[
+    "create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio",
+    "2024-01-01 03:55:00,BTCUSDT,12345.6,500000000,,,,1.12"
+  ].join("\n");
+  const parsedMetrics=parseMetricsCsv({symbol:"BTCUSDT",csvText:metricsCsv});
+  assert.equal(parsedMetrics.rows[0].create_time_ms,Date.UTC(2024,0,1,3,55,0));
+  assert.equal(parsedMetrics.rows[0].count_toptrader_long_short_ratio,null);
+  assert.equal(parsedMetrics.rows[0].sum_taker_long_short_vol_ratio,1.12);
+});
+
+test("5. Duplicate, conflicting kline, and gap detection with zero synthetic forward-fill",()=>{
+  const t0=Date.UTC(2024,0,1,0,0,0);
+  const t1=t0+INTERVAL_MS["4h"];
+  const t3=t0+3*INTERVAL_MS["4h"]; // skips t2 -> KLINE_GAP
+
+  const csv=[
+    `${t0},100,105,99,104,10,${t0+INTERVAL_MS["4h"]-1},1020,50,5,510,0`,
+    `${t0},100,105,99,104,10,${t0+INTERVAL_MS["4h"]-1},1020,50,5,510,0`, // duplicate
+    `${t1},104,106,103,105,12,${t1+INTERVAL_MS["4h"]-1},1248,60,6,624,0`,
+    `${t1},104,107,103,106,12,${t1+INTERVAL_MS["4h"]-1},1248,60,6,624,0`, // conflict
+    `${t3},106,108,105,107,8,${t3+INTERVAL_MS["4h"]-1},850,40,4,425,0`
+  ].join("\n");
+
+  const res=parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:csv});
+  assert.equal(res.rows.length,3,"Must NOT insert synthetic forward-fill row for missing t2");
+  assert.deepEqual(res.anomalies.map(a=>a.code),["DUPLICATE_KLINE","CONFLICTING_KLINE","KLINE_GAP"]);
+  assert.equal(res.anomalies[2].event_time_ms,t1+INTERVAL_MS["4h"]);
+});
+
+test("6. Funding +3ms jitter settlement_slot_ms alignment & zero lookahead",()=>{
+  const t08=Date.UTC(2024,0,1,8,0,0);
+  const fundingCsv=[
+    "calc_time,funding_interval_hours,last_funding_rate",
+    `${t08+3},8,0.0001`,
+    `${t08+8*3600000+2},8,0.0009`
+  ].join("\n");
+  const parsed=parseFundingCsv({symbol:"BTCUSDT",csvText:fundingCsv});
+  assert.equal(parsed.rows[0].calc_time_ms,t08+3);
+  assert.equal(parsed.rows[0].settlement_slot_ms,t08);
+  assert.equal(parsed.rows[1].settlement_slot_ms,t08+8*3600000);
+
+  // Jitter > 60s rejected
+  assert.throws(
+    ()=>parseFundingCsv({symbol:"BTCUSDT",csvText:`calc_time,funding_interval_hours,last_funding_rate\n${t08+60001},8,0.0001\n`}),
+    err=>err.code==="INVALID_TIMESTAMP"
+  );
+});
+
+test("7. OI strict <= bar_close_time_ms alignment (+1ms excluded) & DuckDB SQL end-to-end",{skip:!hasDuckdb},()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-e2e-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const barOpen=Date.UTC(2024,0,1,4,0,0); // 04:00:00Z
+    const barClose=barOpen+INTERVAL_MS["4h"]-1; // 07:59:59.999Z
+    const t08=Date.UTC(2024,0,1,8,0,0); // 08:00:00Z
+    const t16=Date.UTC(2024,0,1,16,0,0);
+
+    const writeArtifact=(relPath,csvName,csvBody)=>{
+      const zip=buildSingleEntryZip(csvName,csvBody);
+      const sha=createHash("sha256").update(zip).digest("hex");
+      const full=join(rawDir,relPath);
+      mkdirSync(join(full,".."),{recursive:true});
+      writeFileSync(full,zip);
+      writeFileSync(`${full}.CHECKSUM`,`${sha}  ${relPath.split("/").at(-1)}\n`);
+    };
+
+    const btcSpot=`${barOpen},40000,40500,39800,40200,100,${barClose},4020000,500,50,2010000,0\n`;
+    const ethSpot=`${barOpen},2000,2050,1980,2000,200,${barClose},400000,400,100,200000,0\n`;
+    const ethPerp=[
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${barOpen},2002,2055,1982,2010,250,${barClose},502500,450,125,251250,0`
+    ].join("\n");
+    const ethFunding=[
+      "calc_time,funding_interval_hours,last_funding_rate",
+      `${t08+3},8,0.00015`,
+      `${t16+2},8,0.00999`
+    ].join("\n");
+    // Exact close_time (07:59:59) included; 08:00:00 (> barClose by 1ms) MUST be excluded!
+    const ethMetricsDay=`create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio\n2024-01-01 07:59:59,ETHUSDT,50000,100000000,1.2,1.3,1.1,0.95\n2024-01-01 08:00:00,ETHUSDT,99999,199999999,9.9,9.9,9.9,9.9\n`;
+
+    writeArtifact("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip","BTCUSDT-4h-2024-01.csv",btcSpot);
+    writeArtifact("data/spot/monthly/klines/ETHUSDT/4h/ETHUSDT-4h-2024-01.zip","ETHUSDT-4h-2024-01.csv",ethSpot);
+    writeArtifact("data/futures/um/monthly/klines/ETHUSDT/4h/ETHUSDT-4h-2024-01.zip","ETHUSDT-4h-2024-01.csv",ethPerp);
+    writeArtifact("data/futures/um/monthly/fundingRate/ETHUSDT/ETHUSDT-fundingRate-2024-01.zip","ETHUSDT-fundingRate-2024-01.csv",ethFunding);
+    writeArtifact("data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2024-01-01.zip","ETHUSDT-metrics-2024-01-01.csv",ethMetricsDay);
+
+    const dbPath=join(tmp,"lake.duckdb");
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath});
+
+    const rows=runDuckdbSql(
+      dbPath,
+      `SELECT * FROM aligned_4h_panel WHERE symbol = 'ETHUSDT' AND open_time_ms = ${barOpen};`,
+      {json:true}
+    );
+    assert.equal(rows.length,1);
+    const r=rows[0];
+    assert.equal(r.funding_settlement_slot_ms,t08);
+    assert.equal(r.funding_rate,0.00015);
+    assert.equal(r.oi_last_create_time_ms,Date.UTC(2024,0,1,7,59,59));
+    assert.equal(r.sum_open_interest,50000);
+    assert.ok(Math.abs(r.basis-((2010-2000)/2000))<1e-12);
+    assert.ok(Math.abs(r.alt_btc_close-(2000/40200))<1e-12);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("8. Point-in-time universe_membership anti-survivorship & lifecycle transitions",()=>{
+  const makeDaily=(symbol,startIso,days,dailyQuoteVol)=>{
+    const startMs=Date.parse(startIso);
+    return Array.from({length:days},(_,i)=>{
+      const open=startMs+i*86400000;
+      return {symbol,interval:"1d",open_time_ms:open,close_time_ms:open+86400000-1,quote_volume:dailyQuoteVol};
+    });
+  };
+
+  const baseDaily=[
+    ...makeDaily("BTCUSDT","2024-01-01T00:00:00.000Z",300,200_000_000),
+    ...makeDaily("MATICUSDT","2024-01-01T00:00:00.000Z",250,20_000_000),
+    ...makeDaily("POLUSDT","2024-09-10T00:00:00.000Z",50,30_000_000),
+    ...makeDaily("EOSUSDT","2024-01-01T00:00:00.000Z",300,15_000_000)
+  ];
+
+  // Future change after 2024-09-01 must NOT alter 2024-08 or 2024-09 membership
+  const alteredFutureDaily=[
+    ...baseDaily,
+    ...makeDaily("SOLUSDT","2024-09-05T00:00:00.000Z",40,999_000_000)
+  ];
+
+  const months=["2024-08","2024-09","2024-10","2025-05"];
+  const m1=computeUniverseMembership({dailyKlines:baseDaily,config:CONFIG,months});
+  const m2=computeUniverseMembership({dailyKlines:alteredFutureDaily,config:CONFIG,months});
+
+  assert.deepEqual(
+    m1.filter(r=>r.as_of_month==="2024-08"||r.as_of_month==="2024-09"),
+    m2.filter(r=>r.as_of_month==="2024-08"||r.as_of_month==="2024-09")
+  );
+
+  // MATICUSDT selected in 2024-08, MIGRATED in 2024-09; POLUSDT inherits listing age and enters SELECTED in 2024-10
+  const maticAug=m1.find(r=>r.as_of_month==="2024-08"&&r.symbol==="MATICUSDT");
+  const maticSep=m1.find(r=>r.as_of_month==="2024-09"&&r.symbol==="MATICUSDT");
+  const polOct=m1.find(r=>r.as_of_month==="2024-10"&&r.symbol==="POLUSDT");
+  const eosMay=m1.find(r=>r.as_of_month==="2025-05"&&r.symbol==="EOSUSDT");
+
+  assert.equal(maticAug.status,"SELECTED");
+  assert.equal(maticSep.status,"MIGRATED");
+  assert.equal(polOct.status,"SELECTED");
+  assert.equal(polOct.alias_of,"MATICUSDT");
+  assert.equal(eosMay.status,"DELISTED");
+});
+
+test("9. 3-way split lockfile guard rejects HOLDOUT_LOCKED and manifest SHA mismatch",()=>{
+  // VALIDATION allowed
+  const valRes=verifySplitGuard({
+    splitsLock:SPLITS_LOCK,
+    queryEndMs:Date.parse("2024-12-31T23:59:59.999Z")
+  });
+  assert.equal(valRes.split,"VALIDATION");
+  assert.equal(valRes.holdoutUnlocked,false);
+
+  // LOCKED_HOLDOUT blocked by default
+  assert.throws(
+    ()=>verifySplitGuard({splitsLock:SPLITS_LOCK,queryEndMs:Date.parse("2025-01-01T00:00:00.000Z")}),
+    err=>err.code==="HOLDOUT_LOCKED"
+  );
+
+  // Explicit unlock allows holdout
+  const unlocked=verifySplitGuard({
+    splitsLock:SPLITS_LOCK,
+    queryEndMs:Date.parse("2025-06-01T00:00:00.000Z"),
+    unlockHoldout:true
+  });
+  assert.equal(unlocked.split,"LOCKED_HOLDOUT");
+  assert.equal(unlocked.holdoutUnlocked,true);
+
+  // Manifest SHA mismatch rejected
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-manifest-"));
+  try{
+    const manifestPath=join(tmp,"manifest.json");
+    writeFileSync(manifestPath,"{\"ok\":true}\n");
+    const goodSha=createHash("sha256").update(readFileSync(manifestPath)).digest("hex");
+    assert.equal(
+      verifySplitGuard({
+        splitsLock:{...SPLITS_LOCK,manifest_sha256:goodSha},
+        queryEndMs:Date.parse("2024-06-01T00:00:00.000Z"),
+        manifestPath
+      }).manifestSha256,
+      goodSha
+    );
+    assert.throws(
+      ()=>verifySplitGuard({
+        splitsLock:{...SPLITS_LOCK,manifest_sha256:"0".repeat(64)},
+        queryEndMs:Date.parse("2024-06-01T00:00:00.000Z"),
+        manifestPath
+      }),
+      err=>err.code==="MANIFEST_MISMATCH"
+    );
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("10. URL & symbol allowlist rejects path traversal and non-Binance hosts",()=>{
+  assert.equal(validateSymbol("BTCUSDT"),"BTCUSDT");
+  for(const badSym of ["../BTCUSDT","BTC/USDT","BTCUSDT?x=1","btcusdt","A"]){
+    assert.throws(()=>validateSymbol(badSym),err=>err.code==="INVALID_SYMBOL");
+  }
+
+  const okUrl="https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip";
+  assert.equal(assertAllowedOriginUrl(okUrl,CONFIG.allowed_origins),okUrl);
+
+  for(const badUrl of [
+    "https://evil.example.com/data/spot/monthly/klines/BTCUSDT/4h/x.zip",
+    "http://data.binance.vision/data/spot/monthly/klines/BTCUSDT/4h/x.zip",
+    "https://data.binance.vision/data/../secret.zip",
+    "https://data.binance.vision/data/spot?token=abc"
+  ]){
+    assert.throws(()=>assertAllowedOriginUrl(badUrl,CONFIG.allowed_origins),err=>err.code==="FORBIDDEN_ORIGIN");
+  }
+
+  assert.throws(
+    ()=>buildVisionArtifactSpec({
+      dataset:"spot_klines",
+      symbol:"BTCUSDT",
+      interval:"4h",
+      period:"2024-01",
+      baseOrigin:"https://evil.com",
+      allowedOrigins:CONFIG.allowed_origins
+    }),
+    err=>err.code==="FORBIDDEN_ORIGIN"
+  );
+});

@@ -1,0 +1,565 @@
+import {createHash} from "node:crypto";
+import {execFileSync} from "node:child_process";
+import {existsSync,mkdirSync,readdirSync,readFileSync,rmSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
+import {
+  detectKlineSequenceAnomalies,
+  INTERVAL_MS,
+  parseFundingCsv,
+  parseKlinesCsv,
+  parseMetricsCsv
+} from "./csv.js";
+import {enumerateMonths} from "./fetch.js";
+import {extractSingleFileZip,verifyChecksum} from "./zip.js";
+
+const DAY_MS=86400000;
+const DEFAULT_DUCKDB_PATHS=["/usr/local/bin/duckdb","/usr/bin/duckdb"];
+
+function codedError(code,message){
+  const err=new Error(`${code}: ${message}`);
+  err.code=code;
+  return err;
+}
+
+export function resolveDuckdbBin(duckdbBin=null){
+  if(duckdbBin){
+    if(!existsSync(duckdbBin)){
+      throw codedError("DUCKDB_NOT_FOUND",`DuckDB binary not found at ${duckdbBin}`);
+    }
+    return duckdbBin;
+  }
+  for(const candidate of DEFAULT_DUCKDB_PATHS){
+    if(existsSync(candidate))return candidate;
+  }
+  throw codedError("DUCKDB_NOT_FOUND","DuckDB binary not found in /usr/local/bin/duckdb or /usr/bin/duckdb");
+}
+
+function sqlStr(val){
+  if(val===null||val===undefined)return "NULL";
+  return `'${String(val).replaceAll("'","''")}'`;
+}
+
+export function runDuckdbSql(dbPath,sql,{duckdbBin=null,json=false}={}){
+  const bin=resolveDuckdbBin(duckdbBin);
+  const args=json?[dbPath,"-json"]:[dbPath];
+  const stdout=execFileSync(bin,args,{
+    input:sql,
+    encoding:"utf8",
+    maxBuffer:64*1024*1024
+  });
+  if(!json)return stdout;
+  const trimmed=stdout.trim();
+  return trimmed?JSON.parse(trimmed):[];
+}
+
+export function verifySplitGuard({splitsLock,queryEndMs,unlockHoldout=false,manifestPath=null}){
+  if(!splitsLock||!splitsLock.splits||!splitsLock.splits.LOCKED_HOLDOUT){
+    throw codedError("INVALID_SPLIT_LOCK","Malformed splits.lock.json");
+  }
+  let actualManifestSha256=null;
+  if(manifestPath&&existsSync(manifestPath)){
+    actualManifestSha256=createHash("sha256").update(readFileSync(manifestPath)).digest("hex");
+    if(splitsLock.manifest_sha256&&splitsLock.manifest_sha256!==actualManifestSha256){
+      throw codedError(
+        "MANIFEST_MISMATCH",
+        `manifest.json SHA-256 mismatch: expected ${splitsLock.manifest_sha256}, got ${actualManifestSha256}`
+      );
+    }
+  }else if(splitsLock.manifest_sha256&&manifestPath){
+    throw codedError("MANIFEST_MISMATCH",`Missing manifest.json at ${manifestPath}`);
+  }
+
+  const holdoutStartMs=splitsLock.splits.LOCKED_HOLDOUT.start_ms;
+  const isUnlocked=Boolean(unlockHoldout||splitsLock.holdout_unlocked);
+  if(Number.isFinite(queryEndMs)&&queryEndMs>=holdoutStartMs&&!isUnlocked){
+    throw codedError(
+      "HOLDOUT_LOCKED",
+      `Query end (${new Date(queryEndMs).toISOString()}) touches LOCKED_HOLDOUT (>= ${splitsLock.splits.LOCKED_HOLDOUT.start_iso}); pass --unlock-holdout to override`
+    );
+  }
+
+  let split="TRAIN";
+  if(Number.isFinite(queryEndMs)){
+    if(queryEndMs>=holdoutStartMs){
+      split="LOCKED_HOLDOUT";
+    }else if(queryEndMs>=splitsLock.splits.VALIDATION.start_ms){
+      split="VALIDATION";
+    }
+  }
+
+  return {
+    split,
+    holdoutUnlocked:isUnlocked,
+    manifestSha256:actualManifestSha256
+  };
+}
+
+export function computeUniverseMembership({dailyKlines,config,months}){
+  const rules=config.universe_rules;
+  const lifecycle=config.symbol_lifecycle||{};
+  const bySymbol=new Map();
+
+  for(const row of dailyKlines){
+    if(row.interval&&row.interval!=="1d")continue;
+    if(!bySymbol.has(row.symbol))bySymbol.set(row.symbol,[]);
+    bySymbol.get(row.symbol).push(row);
+  }
+  for(const rows of bySymbol.values()){
+    rows.sort((a,b)=>a.open_time_ms-b.open_time_ms);
+  }
+
+  const results=[];
+  for(const asOfMonth of months){
+    const [year,month]=asOfMonth.split("-").map(Number);
+    const monthStartMs=Date.UTC(year,month-1,1);
+    const windowStartMs=monthStartMs-rules.trailing_days*DAY_MS;
+    const candidates=[];
+    const nonCandidates=[];
+
+    for(const symbol of config.symbols){
+      const rows=bySymbol.get(symbol)||[];
+      // Strict point-in-time: ONLY bars closed strictly before monthStartMs.
+      const priorRows=rows.filter(r=>r.close_time_ms<monthStartMs);
+      const lc=lifecycle[symbol]||null;
+      const aliasOf=lc?.alias_of??null;
+
+      let effectiveListedAtMs=priorRows.length>0?priorRows[0].open_time_ms:null;
+      if(aliasOf&&lc?.effective_month&&asOfMonth>=lc.effective_month){
+        const predRows=(bySymbol.get(aliasOf)||[]).filter(r=>r.close_time_ms<monthStartMs);
+        if(predRows.length>0){
+          const predListed=predRows[0].open_time_ms;
+          effectiveListedAtMs=effectiveListedAtMs===null?predListed:Math.min(effectiveListedAtMs,predListed);
+        }
+      }
+
+      if(effectiveListedAtMs===null){
+        continue;
+      }
+
+      const trailingRows=priorRows.filter(r=>r.open_time_ms>=windowStartMs);
+      const trailingQuoteVol=trailingRows.reduce((acc,r)=>acc+r.quote_volume,0);
+      const daysPresent=trailingRows.length;
+      const listedDays=(monthStartMs-effectiveListedAtMs)/DAY_MS;
+
+      if(lc?.migrated_to&&lc.effective_month&&asOfMonth>=lc.effective_month){
+        nonCandidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"MIGRATED",
+          alias_of:aliasOf
+        });
+        continue;
+      }
+      if(lc?.delisted_month&&asOfMonth>=lc.delisted_month){
+        nonCandidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"DELISTED",
+          alias_of:aliasOf
+        });
+        continue;
+      }
+
+      if(
+        listedDays>=rules.min_listed_days&&
+        daysPresent>=rules.min_days_present&&
+        trailingQuoteVol>=rules.min_trailing_30d_quote_vol_usdt
+      ){
+        candidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"ELIGIBLE",
+          alias_of:aliasOf
+        });
+      }else{
+        nonCandidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"EXCLUDED",
+          alias_of:aliasOf
+        });
+      }
+    }
+
+    candidates.sort((a,b)=>(b.trailing_30d_quote_vol_usdt-a.trailing_30d_quote_vol_usdt)||a.symbol.localeCompare(b.symbol));
+    for(let i=0;i<candidates.length;i++){
+      if(i<rules.top_n){
+        candidates[i].status="SELECTED";
+      }
+    }
+    const monthRows=[...candidates,...nonCandidates].sort((a,b)=>a.symbol.localeCompare(b.symbol));
+    results.push(...monthRows);
+  }
+  return results;
+}
+
+function collectRawZipFiles(rawDir){
+  const files=[];
+  if(!existsSync(rawDir))return files;
+  function walk(dir){
+    for(const entry of readdirSync(dir,{withFileTypes:true})){
+      const full=join(dir,entry.name);
+      if(entry.isDirectory()){
+        walk(full);
+      }else if(entry.isFile()&&entry.name.endsWith(".zip")){
+        files.push(full);
+      }
+    }
+  }
+  walk(rawDir);
+  return files.sort();
+}
+
+function classifyRawFile(relPath){
+  const norm=relPath.replaceAll("\\","/");
+  let m;
+  if((m=norm.match(/^data\/spot\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-\d{4}-\d{2}\.zip$/))){
+    return {dataset:"spot_klines",symbol:m[1],interval:m[2]};
+  }
+  if((m=norm.match(/^data\/futures\/um\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-\d{4}-\d{2}\.zip$/))){
+    return {dataset:"perp_klines",symbol:m[1],interval:m[2]};
+  }
+  if((m=norm.match(/^data\/futures\/um\/monthly\/fundingRate\/([A-Z0-9]+)\/\1-fundingRate-\d{4}-\d{2}\.zip$/))){
+    return {dataset:"funding_rates",symbol:m[1],interval:null};
+  }
+  if((m=norm.match(/^data\/futures\/um\/daily\/metrics\/([A-Z0-9]+)\/\1-metrics-\d{4}-\d{2}-\d{2}\.zip$/))){
+    return {dataset:"oi_metrics_raw",symbol:m[1],interval:null};
+  }
+  return null;
+}
+
+function csvCell(v){
+  if(v===null||v===undefined)return "";
+  const s=String(v);
+  if(/[",\r\n]/.test(s))return `"${s.replaceAll('"','""')}"`;
+  return s;
+}
+
+function writeCsvTable(filePath,headers,rows,extractors){
+  const lines=[headers.join(",")];
+  for(const row of rows){
+    lines.push(extractors.map(fn=>csvCell(fn(row))).join(","));
+  }
+  writeFileSync(filePath,lines.join("\n")+"\n","utf8");
+}
+
+export function ingestDataLake({
+  config,
+  dataDir,
+  dbPath=join(dataDir,"lake.duckdb"),
+  schemaPath=new URL("./schema.sql",import.meta.url),
+  duckdbBin=null
+}){
+  const rawDir=join(dataDir,"raw");
+  const tmpDir=join(dataDir,".tmp");
+  const zipFiles=collectRawZipFiles(rawDir);
+
+  const spotByKey=new Map();
+  const perpByKey=new Map();
+  const fundingRows=[];
+  const oiRawRows=[];
+  const anomalies=[];
+
+  for(const zipPath of zipFiles){
+    const relPath=zipPath.slice(rawDir.length+1).replaceAll("\\","/");
+    const meta=classifyRawFile(relPath);
+    if(!meta)continue;
+
+    const zipBuf=readFileSync(zipPath);
+    const checksumPath=`${zipPath}.CHECKSUM`;
+    if(existsSync(checksumPath)){
+      const sumText=readFileSync(checksumPath,"utf8");
+      verifyChecksum(zipBuf,sumText,relPath.split("/").at(-1));
+    }
+
+    const {content}=extractSingleFileZip(zipBuf);
+    const csvText=content.toString("utf8");
+
+    if(meta.dataset==="spot_klines"||meta.dataset==="perp_klines"){
+      const kind=meta.dataset==="spot_klines"?"spot":"perp";
+      const parsed=parseKlinesCsv({
+        kind,
+        symbol:meta.symbol,
+        interval:meta.interval,
+        csvText,
+        sourceFile:relPath
+      });
+      const target=meta.dataset==="spot_klines"?spotByKey:perpByKey;
+      const key=`${meta.symbol}|${meta.interval}`;
+      if(!target.has(key))target.set(key,[]);
+      target.get(key).push(...parsed.rows);
+      for(const a of parsed.anomalies){
+        if(a.code!=="KLINE_GAP")anomalies.push(a);
+      }
+    }else if(meta.dataset==="funding_rates"){
+      const parsed=parseFundingCsv({
+        symbol:meta.symbol,
+        csvText,
+        sourceFile:relPath
+      });
+      fundingRows.push(...parsed.rows);
+      anomalies.push(...parsed.anomalies);
+    }else if(meta.dataset==="oi_metrics_raw"){
+      const parsed=parseMetricsCsv({
+        symbol:meta.symbol,
+        csvText,
+        sourceFile:relPath
+      });
+      oiRawRows.push(...parsed.rows);
+      anomalies.push(...parsed.anomalies);
+    }
+  }
+
+  const spotRows=[];
+  for(const [key,rows] of spotByKey.entries()){
+    const [symbol,interval]=key.split("|");
+    const checked=detectKlineSequenceAnomalies(rows,INTERVAL_MS[interval],{
+      dataset:"spot_klines",
+      symbol,
+      interval
+    });
+    spotRows.push(...checked.rows);
+    anomalies.push(...checked.anomalies);
+  }
+
+  const perpRows=[];
+  for(const [key,rows] of perpByKey.entries()){
+    const [symbol,interval]=key.split("|");
+    const checked=detectKlineSequenceAnomalies(rows,INTERVAL_MS[interval],{
+      dataset:"perp_klines",
+      symbol,
+      interval
+    });
+    perpRows.push(...checked.rows);
+    anomalies.push(...checked.anomalies);
+  }
+
+  const dedupFunding=new Map();
+  for(const r of fundingRows){
+    const k=`${r.symbol}|${r.calc_time_ms}`;
+    if(!dedupFunding.has(k))dedupFunding.set(k,r);
+  }
+  const finalFunding=[...dedupFunding.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.calc_time_ms-b.calc_time_ms);
+
+  const dedupOi=new Map();
+  for(const r of oiRawRows){
+    const k=`${r.symbol}|${r.create_time_ms}`;
+    if(!dedupOi.has(k))dedupOi.set(k,r);
+  }
+  const finalOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
+
+  const months=enumerateMonths(config.date_window.start_month,config.date_window.end_month);
+  const dailySpot=spotRows.filter(r=>r.interval==="1d");
+  const universeRows=computeUniverseMembership({
+    dailyKlines:dailySpot,
+    config,
+    months
+  });
+
+  mkdirSync(dataDir,{recursive:true});
+  rmSync(tmpDir,{recursive:true,force:true});
+  mkdirSync(tmpDir,{recursive:true});
+
+  try{
+    const spotCsv=join(tmpDir,"spot_klines.csv");
+    const perpCsv=join(tmpDir,"perp_klines.csv");
+    const fundingCsv=join(tmpDir,"funding_rates.csv");
+    const oiCsv=join(tmpDir,"oi_metrics_raw.csv");
+    const universeCsv=join(tmpDir,"universe_membership.csv");
+    const anomalyCsv=join(tmpDir,"ingest_anomalies.csv");
+
+    const klineHeaders=[
+      "symbol","interval","open_time_ms","close_time_ms","open","high","low","close",
+      "volume","quote_volume","trade_count","taker_buy_volume","taker_buy_quote_volume","source_file"
+    ];
+    const klineExtractors=[
+      r=>r.symbol,r=>r.interval,r=>r.open_time_ms,r=>r.close_time_ms,r=>r.open,r=>r.high,r=>r.low,r=>r.close,
+      r=>r.volume,r=>r.quote_volume,r=>r.trade_count,r=>r.taker_buy_volume,r=>r.taker_buy_quote_volume,r=>r.source_file
+    ];
+    writeCsvTable(spotCsv,klineHeaders,spotRows,klineExtractors);
+    writeCsvTable(perpCsv,klineHeaders,perpRows,klineExtractors);
+
+    writeCsvTable(
+      fundingCsv,
+      ["symbol","calc_time_ms","settlement_slot_ms","funding_interval_hours","last_funding_rate","source_file"],
+      finalFunding,
+      [r=>r.symbol,r=>r.calc_time_ms,r=>r.settlement_slot_ms,r=>r.funding_interval_hours,r=>r.last_funding_rate,r=>r.source_file]
+    );
+
+    writeCsvTable(
+      oiCsv,
+      [
+        "symbol","create_time_ms","sum_open_interest","sum_open_interest_value",
+        "count_toptrader_long_short_ratio","sum_toptrader_long_short_ratio",
+        "count_long_short_ratio","sum_taker_long_short_vol_ratio","source_file"
+      ],
+      finalOiRaw,
+      [
+        r=>r.symbol,r=>r.create_time_ms,r=>r.sum_open_interest,r=>r.sum_open_interest_value,
+        r=>r.count_toptrader_long_short_ratio,r=>r.sum_toptrader_long_short_ratio,
+        r=>r.count_long_short_ratio,r=>r.sum_taker_long_short_vol_ratio,r=>r.source_file
+      ]
+    );
+
+    writeCsvTable(
+      universeCsv,
+      ["as_of_month","symbol","trailing_30d_quote_vol_usdt","listed_at_ms","status","alias_of"],
+      universeRows,
+      [r=>r.as_of_month,r=>r.symbol,r=>r.trailing_30d_quote_vol_usdt,r=>r.listed_at_ms,r=>r.status,r=>r.alias_of]
+    );
+
+    writeCsvTable(
+      anomalyCsv,
+      ["dataset","symbol","interval","event_time_ms","code","detail","source_file"],
+      anomalies,
+      [r=>r.dataset,r=>r.symbol,r=>r.interval,r=>r.event_time_ms,r=>r.code,r=>r.detail,r=>r.source_file]
+    );
+
+    const schemaSql=readFileSync(schemaPath,"utf8");
+    const loadSql=`
+${schemaSql}
+DELETE FROM spot_klines;
+DELETE FROM perp_klines;
+DELETE FROM funding_rates;
+DELETE FROM oi_metrics_raw;
+DELETE FROM oi_metrics;
+DELETE FROM universe_membership;
+DELETE FROM ingest_anomalies;
+
+COPY spot_klines FROM ${sqlStr(spotCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY perp_klines FROM ${sqlStr(perpCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY funding_rates FROM ${sqlStr(fundingCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY oi_metrics_raw FROM ${sqlStr(oiCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY universe_membership FROM ${sqlStr(universeCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY ingest_anomalies FROM ${sqlStr(anomalyCsv)} (HEADER, DELIMITER ',', NULL '');
+
+INSERT INTO oi_metrics
+WITH all_bars AS (
+  SELECT
+    COALESCE(s.symbol, p.symbol) AS symbol,
+    COALESCE(s.interval, p.interval) AS interval,
+    COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms
+  FROM spot_klines s
+  FULL OUTER JOIN perp_klines p
+    ON s.symbol = p.symbol
+   AND s.interval = p.interval
+   AND s.open_time_ms = p.open_time_ms
+)
+SELECT
+  b.symbol,
+  b.interval,
+  b.open_time_ms,
+  b.close_time_ms,
+  r.create_time_ms AS oi_last_create_time_ms,
+  r.sum_open_interest,
+  r.sum_open_interest_value,
+  r.count_toptrader_long_short_ratio,
+  r.sum_toptrader_long_short_ratio,
+  r.count_long_short_ratio,
+  r.sum_taker_long_short_vol_ratio
+FROM all_bars b
+JOIN LATERAL (
+  SELECT *
+  FROM oi_metrics_raw r
+  WHERE r.symbol = b.symbol
+    AND r.create_time_ms > b.open_time_ms
+    AND r.create_time_ms <= b.close_time_ms
+  ORDER BY r.create_time_ms DESC
+  LIMIT 1
+) r ON TRUE;
+`;
+    runDuckdbSql(dbPath,loadSql,{duckdbBin});
+  }finally{
+    rmSync(tmpDir,{recursive:true,force:true});
+  }
+
+  return {
+    dbPath,
+    counts:{
+      spot_klines:spotRows.length,
+      perp_klines:perpRows.length,
+      funding_rates:finalFunding.length,
+      oi_metrics_raw:finalOiRaw.length,
+      universe_membership:universeRows.length,
+      ingest_anomalies:anomalies.length
+    }
+  };
+}
+
+export function generateQualityReport({dbPath,duckdbBin=null,outPath=null}){
+  const countsRows=runDuckdbSql(dbPath,`
+    SELECT 'spot_klines' AS tbl, COUNT(*)::BIGINT AS cnt, MIN(open_time_ms) AS min_ms, MAX(close_time_ms) AS max_ms FROM spot_klines
+    UNION ALL
+    SELECT 'perp_klines', COUNT(*)::BIGINT, MIN(open_time_ms), MAX(close_time_ms) FROM perp_klines
+    UNION ALL
+    SELECT 'funding_rates', COUNT(*)::BIGINT, MIN(calc_time_ms), MAX(calc_time_ms) FROM funding_rates
+    UNION ALL
+    SELECT 'oi_metrics_raw', COUNT(*)::BIGINT, MIN(create_time_ms), MAX(create_time_ms) FROM oi_metrics_raw
+    UNION ALL
+    SELECT 'oi_metrics', COUNT(*)::BIGINT, MIN(open_time_ms), MAX(close_time_ms) FROM oi_metrics
+    UNION ALL
+    SELECT 'universe_membership', COUNT(*)::BIGINT, NULL, NULL FROM universe_membership
+    UNION ALL
+    SELECT 'ingest_anomalies', COUNT(*)::BIGINT, MIN(event_time_ms), MAX(event_time_ms) FROM ingest_anomalies;
+  `,{duckdbBin,json:true});
+
+  const anomalySummary=runDuckdbSql(dbPath,`
+    SELECT code, COUNT(*)::BIGINT AS cnt
+    FROM ingest_anomalies
+    GROUP BY code
+    ORDER BY code;
+  `,{duckdbBin,json:true});
+
+  const universeSummary=runDuckdbSql(dbPath,`
+    SELECT
+      as_of_month,
+      SUM(CASE WHEN status = 'SELECTED' THEN 1 ELSE 0 END)::BIGINT AS selected_count,
+      SUM(CASE WHEN status = 'ELIGIBLE' THEN 1 ELSE 0 END)::BIGINT AS eligible_count,
+      SUM(CASE WHEN status = 'MIGRATED' THEN 1 ELSE 0 END)::BIGINT AS migrated_count,
+      SUM(CASE WHEN status = 'DELISTED' THEN 1 ELSE 0 END)::BIGINT AS delisted_count
+    FROM universe_membership
+    GROUP BY as_of_month
+    ORDER BY as_of_month;
+  `,{duckdbBin,json:true});
+
+  const report={counts:countsRows,anomalies:anomalySummary,universe:universeSummary};
+
+  if(outPath){
+    const fmtDate=ms=>ms===null||ms===undefined?"—":new Date(Number(ms)).toISOString();
+    const lines=[
+      "# Binance Vision 歷史資料湖品質報告",
+      "",
+      "## 資料表筆數與時間涵蓋",
+      "| 資料表 | 筆數 | 起始 (UTC) | 結束 (UTC) |",
+      "|---|---|---|---|",
+      ...countsRows.map(r=>`| \`${r.tbl}\` | ${r.cnt} | ${fmtDate(r.min_ms)} | ${fmtDate(r.max_ms)} |`),
+      "",
+      "## 異常統計（無合成補值）",
+      anomalySummary.length===0
+        ?"- 無異常記錄。"
+        :anomalySummary.map(r=>`- \`${r.code}\`: ${r.cnt}`).join("\n"),
+      "",
+      "## 月度 Universe 統計（Point-in-Time）",
+      universeSummary.length===0
+        ?"- 尚無月度 universe 記錄。"
+        :[
+          "| 月份 | SELECTED | ELIGIBLE | MIGRATED | DELISTED |",
+          "|---|---|---|---|---|",
+          ...universeSummary.map(r=>`| ${r.as_of_month} | ${r.selected_count} | ${r.eligible_count} | ${r.migrated_count} | ${r.delisted_count} |`)
+        ].join("\n"),
+      ""
+    ];
+    writeFileSync(outPath,lines.join("\n"),"utf8");
+  }
+
+  return report;
+}

@@ -1,0 +1,273 @@
+CREATE TABLE IF NOT EXISTS spot_klines (
+  symbol VARCHAR NOT NULL,
+  interval VARCHAR NOT NULL,
+  open_time_ms BIGINT NOT NULL,
+  close_time_ms BIGINT NOT NULL,
+  open DOUBLE NOT NULL,
+  high DOUBLE NOT NULL,
+  low DOUBLE NOT NULL,
+  close DOUBLE NOT NULL,
+  volume DOUBLE NOT NULL,
+  quote_volume DOUBLE NOT NULL,
+  trade_count BIGINT NOT NULL,
+  taker_buy_volume DOUBLE NOT NULL,
+  taker_buy_quote_volume DOUBLE NOT NULL,
+  source_file VARCHAR NOT NULL,
+  PRIMARY KEY (symbol, interval, open_time_ms)
+);
+
+CREATE TABLE IF NOT EXISTS perp_klines (
+  symbol VARCHAR NOT NULL,
+  interval VARCHAR NOT NULL,
+  open_time_ms BIGINT NOT NULL,
+  close_time_ms BIGINT NOT NULL,
+  open DOUBLE NOT NULL,
+  high DOUBLE NOT NULL,
+  low DOUBLE NOT NULL,
+  close DOUBLE NOT NULL,
+  volume DOUBLE NOT NULL,
+  quote_volume DOUBLE NOT NULL,
+  trade_count BIGINT NOT NULL,
+  taker_buy_volume DOUBLE NOT NULL,
+  taker_buy_quote_volume DOUBLE NOT NULL,
+  source_file VARCHAR NOT NULL,
+  PRIMARY KEY (symbol, interval, open_time_ms)
+);
+
+CREATE TABLE IF NOT EXISTS funding_rates (
+  symbol VARCHAR NOT NULL,
+  calc_time_ms BIGINT NOT NULL,
+  settlement_slot_ms BIGINT NOT NULL,
+  funding_interval_hours INTEGER NOT NULL,
+  last_funding_rate DOUBLE NOT NULL,
+  source_file VARCHAR NOT NULL,
+  PRIMARY KEY (symbol, calc_time_ms)
+);
+
+CREATE TABLE IF NOT EXISTS oi_metrics_raw (
+  symbol VARCHAR NOT NULL,
+  create_time_ms BIGINT NOT NULL,
+  sum_open_interest DOUBLE,
+  sum_open_interest_value DOUBLE,
+  count_toptrader_long_short_ratio DOUBLE,
+  sum_toptrader_long_short_ratio DOUBLE,
+  count_long_short_ratio DOUBLE,
+  sum_taker_long_short_vol_ratio DOUBLE,
+  source_file VARCHAR NOT NULL,
+  PRIMARY KEY (symbol, create_time_ms)
+);
+
+CREATE TABLE IF NOT EXISTS oi_metrics (
+  symbol VARCHAR NOT NULL,
+  interval VARCHAR NOT NULL,
+  open_time_ms BIGINT NOT NULL,
+  close_time_ms BIGINT NOT NULL,
+  oi_last_create_time_ms BIGINT NOT NULL,
+  sum_open_interest DOUBLE,
+  sum_open_interest_value DOUBLE,
+  count_toptrader_long_short_ratio DOUBLE,
+  sum_toptrader_long_short_ratio DOUBLE,
+  count_long_short_ratio DOUBLE,
+  sum_taker_long_short_vol_ratio DOUBLE,
+  PRIMARY KEY (symbol, interval, open_time_ms)
+);
+
+CREATE TABLE IF NOT EXISTS universe_membership (
+  as_of_month VARCHAR NOT NULL,
+  symbol VARCHAR NOT NULL,
+  trailing_30d_quote_vol_usdt DOUBLE NOT NULL,
+  listed_at_ms BIGINT NOT NULL,
+  status VARCHAR NOT NULL,
+  alias_of VARCHAR,
+  PRIMARY KEY (as_of_month, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS ingest_anomalies (
+  dataset VARCHAR NOT NULL,
+  symbol VARCHAR NOT NULL,
+  interval VARCHAR,
+  event_time_ms BIGINT,
+  code VARCHAR NOT NULL,
+  detail VARCHAR NOT NULL,
+  source_file VARCHAR NOT NULL
+);
+
+CREATE OR REPLACE VIEW aligned_4h_panel AS
+WITH bars AS (
+  SELECT
+    COALESCE(s.symbol, p.symbol) AS symbol,
+    '4h' AS interval,
+    COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) + 1 AS event_at_ms,
+    s.open AS spot_open,
+    s.high AS spot_high,
+    s.low AS spot_low,
+    s.close AS spot_close,
+    s.volume AS spot_volume,
+    s.quote_volume AS spot_quote_volume,
+    p.open AS perp_open,
+    p.high AS perp_high,
+    p.low AS perp_low,
+    p.close AS perp_close,
+    p.volume AS perp_volume,
+    p.quote_volume AS perp_quote_volume
+  FROM (SELECT * FROM spot_klines WHERE interval = '4h') s
+  FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '4h') p
+    ON s.symbol = p.symbol
+   AND s.open_time_ms = p.open_time_ms
+)
+SELECT
+  b.symbol,
+  b.interval,
+  b.open_time_ms,
+  b.close_time_ms,
+  b.event_at_ms,
+  b.spot_open,
+  b.spot_high,
+  b.spot_low,
+  b.spot_close,
+  b.spot_volume,
+  b.spot_quote_volume,
+  b.perp_open,
+  b.perp_high,
+  b.perp_low,
+  b.perp_close,
+  b.perp_volume,
+  b.perp_quote_volume,
+  fund.funding_calc_time_ms,
+  fund.funding_settlement_slot_ms,
+  fund.funding_interval_hours,
+  fund.funding_rate,
+  oi.oi_last_create_time_ms,
+  oi.sum_open_interest,
+  oi.sum_open_interest_value,
+  oi.count_toptrader_long_short_ratio,
+  oi.sum_toptrader_long_short_ratio,
+  oi.count_long_short_ratio,
+  oi.sum_taker_long_short_vol_ratio,
+  CASE
+    WHEN b.spot_close IS NOT NULL AND b.spot_close > 0 AND b.perp_close IS NOT NULL
+      THEN (b.perp_close - b.spot_close) / b.spot_close
+    ELSE NULL
+  END AS basis,
+  btc.close AS btc_spot_close,
+  CASE
+    WHEN b.spot_close IS NOT NULL AND btc.close IS NOT NULL AND btc.close > 0
+      THEN b.spot_close / btc.close
+    ELSE NULL
+  END AS alt_btc_close
+FROM bars b
+LEFT JOIN LATERAL (
+  SELECT
+    f.calc_time_ms AS funding_calc_time_ms,
+    f.settlement_slot_ms AS funding_settlement_slot_ms,
+    f.funding_interval_hours,
+    f.last_funding_rate AS funding_rate
+  FROM funding_rates f
+  WHERE f.symbol = b.symbol
+    AND f.settlement_slot_ms <= b.event_at_ms
+    AND f.settlement_slot_ms >= b.event_at_ms - 28800000
+  ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
+  LIMIT 1
+) fund ON TRUE
+LEFT JOIN oi_metrics oi
+  ON oi.symbol = b.symbol
+ AND oi.interval = '4h'
+ AND oi.open_time_ms = b.open_time_ms
+ AND oi.oi_last_create_time_ms > b.open_time_ms
+ AND oi.oi_last_create_time_ms <= b.close_time_ms
+LEFT JOIN spot_klines btc
+  ON btc.symbol = 'BTCUSDT'
+ AND btc.interval = '4h'
+ AND btc.open_time_ms = b.open_time_ms;
+
+CREATE OR REPLACE VIEW aligned_1d_panel AS
+WITH bars AS (
+  SELECT
+    COALESCE(s.symbol, p.symbol) AS symbol,
+    '1d' AS interval,
+    COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms,
+    COALESCE(s.close_time_ms, p.close_time_ms) + 1 AS event_at_ms,
+    s.open AS spot_open,
+    s.high AS spot_high,
+    s.low AS spot_low,
+    s.close AS spot_close,
+    s.volume AS spot_volume,
+    s.quote_volume AS spot_quote_volume,
+    p.open AS perp_open,
+    p.high AS perp_high,
+    p.low AS perp_low,
+    p.close AS perp_close,
+    p.volume AS perp_volume,
+    p.quote_volume AS perp_quote_volume
+  FROM (SELECT * FROM spot_klines WHERE interval = '1d') s
+  FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '1d') p
+    ON s.symbol = p.symbol
+   AND s.open_time_ms = p.open_time_ms
+)
+SELECT
+  b.symbol,
+  b.interval,
+  b.open_time_ms,
+  b.close_time_ms,
+  b.event_at_ms,
+  b.spot_open,
+  b.spot_high,
+  b.spot_low,
+  b.spot_close,
+  b.spot_volume,
+  b.spot_quote_volume,
+  b.perp_open,
+  b.perp_high,
+  b.perp_low,
+  b.perp_close,
+  b.perp_volume,
+  b.perp_quote_volume,
+  fund.funding_calc_time_ms,
+  fund.funding_settlement_slot_ms,
+  fund.funding_interval_hours,
+  fund.funding_rate,
+  oi.oi_last_create_time_ms,
+  oi.sum_open_interest,
+  oi.sum_open_interest_value,
+  oi.count_toptrader_long_short_ratio,
+  oi.sum_toptrader_long_short_ratio,
+  oi.count_long_short_ratio,
+  oi.sum_taker_long_short_vol_ratio,
+  CASE
+    WHEN b.spot_close IS NOT NULL AND b.spot_close > 0 AND b.perp_close IS NOT NULL
+      THEN (b.perp_close - b.spot_close) / b.spot_close
+    ELSE NULL
+  END AS basis,
+  btc.close AS btc_spot_close,
+  CASE
+    WHEN b.spot_close IS NOT NULL AND btc.close IS NOT NULL AND btc.close > 0
+      THEN b.spot_close / btc.close
+    ELSE NULL
+  END AS alt_btc_close
+FROM bars b
+LEFT JOIN LATERAL (
+  SELECT
+    f.calc_time_ms AS funding_calc_time_ms,
+    f.settlement_slot_ms AS funding_settlement_slot_ms,
+    f.funding_interval_hours,
+    f.last_funding_rate AS funding_rate
+  FROM funding_rates f
+  WHERE f.symbol = b.symbol
+    AND f.settlement_slot_ms <= b.event_at_ms
+    AND f.settlement_slot_ms >= b.event_at_ms - 28800000
+  ORDER BY f.settlement_slot_ms DESC, f.calc_time_ms DESC
+  LIMIT 1
+) fund ON TRUE
+LEFT JOIN oi_metrics oi
+  ON oi.symbol = b.symbol
+ AND oi.interval = '1d'
+ AND oi.open_time_ms = b.open_time_ms
+ AND oi.oi_last_create_time_ms > b.open_time_ms
+ AND oi.oi_last_create_time_ms <= b.close_time_ms
+LEFT JOIN spot_klines btc
+  ON btc.symbol = 'BTCUSDT'
+ AND btc.interval = '1d'
+ AND btc.open_time_ms = b.open_time_ms;
