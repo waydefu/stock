@@ -132,7 +132,8 @@ export function computeUniverseMembership({dailyKlines,config,months}){
     const candidates=[];
     const nonCandidates=[];
 
-    for(const symbol of config.symbols){
+    const candidateSymbols=[...new Set([...(config.symbols||[]),...bySymbol.keys()])].sort();
+    for(const symbol of candidateSymbols){
       const rows=bySymbol.get(symbol)||[];
       // Strict point-in-time: ONLY bars closed strictly before monthStartMs.
       const priorRows=rows.filter(r=>r.close_time_ms<monthStartMs);
@@ -314,7 +315,9 @@ export function ingestDataLake({
 
   const effectiveSplits=splitsLock||JSON.parse(readFileSync(new URL("./splits.lock.json",import.meta.url),"utf8"));
   const holdoutStartMs=effectiveSplits.splits.LOCKED_HOLDOUT.start_ms;
+  const holdoutEndMs=effectiveSplits.splits.LOCKED_HOLDOUT.end_ms;
   const holdoutUnlocked=Boolean(unlockHoldout||effectiveSplits.holdout_unlocked);
+  const effectiveUpperMs=holdoutUnlocked?holdoutEndMs:holdoutStartMs;
 
   let manifestSha256=null;
   let expectedManifestByPath=null;
@@ -360,11 +363,13 @@ export function ingestDataLake({
   const fundingRows=[];
   const oiRawRows=[];
   const anomalies=[];
+  let classifiedCount=0;
 
   for(const zipPath of zipFiles){
     const relPath=zipPath.slice(rawDir.length+1).replaceAll("\\","/");
     const meta=classifyRawFile(relPath);
     if(!meta)continue;
+    classifiedCount+=1;
 
     const zipBuf=readFileSync(zipPath);
     const checksumPath=`${zipPath}.CHECKSUM`;
@@ -456,12 +461,24 @@ export function ingestDataLake({
   }
   const finalOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
 
-  const months=enumerateMonths(config.date_window.start_month,config.date_window.end_month);
-  const dailySpot=spotRows.filter(r=>r.interval==="1d");
+  const totalParsedRows=spotRows.length+perpRows.length+finalFunding.length+finalOiRaw.length;
+  if(classifiedCount===0||totalParsedRows===0){
+    throw codedError(
+      "NO_RAW_DATA",
+      `No recognized Binance Vision records parsed from ${rawDir} (zips=${zipFiles.length}, classified=${classifiedCount}, rows=${totalParsedRows})`
+    );
+  }
+
+  const allMonths=enumerateMonths(config.date_window.start_month,config.date_window.end_month);
+  const allowedMonths=allMonths.filter(m=>{
+    const [y,mo]=m.split("-").map(Number);
+    return Date.UTC(y,mo-1,1)<effectiveUpperMs;
+  });
+  const dailySpot=spotRows.filter(r=>r.interval==="1d"&&r.close_time_ms<effectiveUpperMs);
   const universeRows=computeUniverseMembership({
     dailyKlines:dailySpot,
     config,
-    months
+    months:allowedMonths
   });
 
   mkdirSync(dataDir,{recursive:true});
@@ -527,8 +544,8 @@ export function ingestDataLake({
     const loadSql=`
 ${schemaSql}
 DELETE FROM lake_meta;
-INSERT INTO lake_meta (id, holdout_start_ms, holdout_unlocked, manifest_sha256)
-VALUES (1, ${holdoutStartMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
+INSERT INTO lake_meta (id, holdout_start_ms, holdout_end_ms, holdout_unlocked, manifest_sha256)
+VALUES (1, ${holdoutStartMs}, ${holdoutEndMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
 DELETE FROM spot_klines;
 DELETE FROM perp_klines;
 DELETE FROM funding_rates;

@@ -93,7 +93,8 @@ async function main(){
       command:"fetch",
       manifestPath:result.manifestPath,
       manifestSha256:result.manifestSha256,
-      counts:result.manifest.counts
+      counts:result.manifest.counts,
+      runStats:result.runStats
     },null,2));
     return;
   }
@@ -126,7 +127,10 @@ async function main(){
       unlockHoldout:parseBoolFlag(flags["unlock-holdout"],"unlock-holdout"),
       manifestPath
     });
-    if(parseBoolFlag(flags["lock-manifest"],"lock-manifest")&&res.manifestSha256){
+    if(parseBoolFlag(flags["lock-manifest"],"lock-manifest")){
+      if(!res.manifestSha256){
+        throw new Error(`MANIFEST_MISMATCH: Cannot lock manifest; missing ${manifestPath}`);
+      }
       const updated={...splitsLock,manifest_sha256:res.manifestSha256};
       writeFileSync(splitsPath,JSON.stringify(updated,null,2)+"\n","utf8");
     }

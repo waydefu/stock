@@ -404,17 +404,25 @@ export async function fetchDataLake({
     }
 
     const allArtifacts=[...mergedByPath.values()].sort((a,b)=>a.rel_path.localeCompare(b.rel_path));
+    const periods=allArtifacts.map(a=>String(a.period||"").slice(0,7)).filter(p=>MONTH_RE.test(p)).sort();
+    const manifestWindow=periods.length>0
+      ?{from_month:periods[0],to_month:periods[periods.length-1]}
+      :{from_month:fromMonth,to_month:toMonth};
     const counts={
       total:allArtifacts.length,
       verified:allArtifacts.filter(e=>e.status==="VERIFIED").length,
-      cached:completedEntries.filter(e=>e?.cached).length,
       not_available:allArtifacts.filter(e=>e.status==="NOT_AVAILABLE").length
+    };
+    const runStats={
+      fetched:completedEntries.filter(e=>e?.status==="VERIFIED"&&!e.cached).length,
+      cached:completedEntries.filter(e=>e?.cached).length,
+      not_available:completedEntries.filter(e=>e?.status==="NOT_AVAILABLE").length
     };
 
     const manifest={
       schema_version:1,
       source_origin:baseOrigin,
-      window:{from_month:fromMonth,to_month:toMonth},
+      window:manifestWindow,
       counts,
       artifacts:allArtifacts
     };
@@ -429,7 +437,7 @@ export async function fetchDataLake({
       throw err;
     }
     const manifestSha256=createHash("sha256").update(manifestJson).digest("hex");
-    return {manifestPath,manifestSha256,manifest};
+    return {manifestPath,manifestSha256,manifest,runStats};
   };
 
   const completedEntries=[];
