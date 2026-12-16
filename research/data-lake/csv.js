@@ -145,12 +145,15 @@ function splitCsvLines(csvText){
     .filter(l=>l.length>0);
 }
 
-function parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume=false}){
+function parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume=false,maxEndMs=null,rowIndex=0}){
   const cols=line.split(",");
   if(cols.length!==12){
-    throw codedError("INVALID_CSV",`Expected 12 kline columns, got ${cols.length}`);
+    throw codedError("INVALID_CSV",`Expected 12 kline columns in ${sourceFile||symbol} row ${rowIndex}, got ${cols.length}`);
   }
   const {openTimeMs,closeTimeMs,isPartialBar}=normalizeVisionTimestamp(cols[0],cols[6],intervalMs,{allowPartialBar:true});
+  if(Number.isFinite(maxEndMs)&&(openTimeMs>=maxEndMs||closeTimeMs>=maxEndMs)){
+    return {skipped:true,row:null,anomalies:[]};
+  }
   const open=parseUnsignedDecimal(cols[1],"open");
   const high=parseUnsignedDecimal(cols[2],"high");
   const low=parseUnsignedDecimal(cols[3],"low");
@@ -162,10 +165,10 @@ function parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,stric
   let takerBuyQuoteVolume=parseUnsignedDecimal(cols[10],"taker_buy_quote_volume");
 
   if(open<=0||high<=0||low<=0||close<=0){
-    throw codedError("INVALID_OHLC",`OHLC prices must be positive: ${line}`);
+    throw codedError("INVALID_OHLC",`OHLC prices must be positive (${symbol} ${interval} open_time_ms=${openTimeMs})`);
   }
   if(low>open||open>high||low>close||close>high||low>high){
-    throw codedError("INVALID_OHLC",`OHLC invariant violated (low<=open,close<=high): ${line}`);
+    throw codedError("INVALID_OHLC",`OHLC invariant violated (low<=open,close<=high) (${symbol} ${interval} open_time_ms=${openTimeMs})`);
   }
 
   const rowAnomalies=[];
@@ -182,7 +185,7 @@ function parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,stric
   }
   if(takerBuyVolume>volume||takerBuyQuoteVolume>quoteVolume){
     if(strictTakerVolume){
-      throw codedError("INVALID_VOLUME",`Taker buy volume exceeds total volume: ${line}`);
+      throw codedError("INVALID_VOLUME",`Taker buy volume exceeds total volume (${symbol} ${interval} open_time_ms=${openTimeMs})`);
     }
     rowAnomalies.push({
       dataset,
@@ -288,7 +291,7 @@ export function detectKlineSequenceAnomalies(rows,intervalMs,{dataset,symbol,int
   return {rows:deduped,anomalies};
 }
 
-export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",strictTakerVolume=false}){
+export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",strictTakerVolume=false,maxEndMs=null}){
   if(kind!=="spot"&&kind!=="perp"){
     throw codedError("INVALID_DATASET",`Unsupported klines kind: ${kind}`);
   }
@@ -298,7 +301,7 @@ export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",stric
   }
   const lines=splitCsvLines(csvText);
   if(lines.length===0){
-    return {rows:[],anomalies:[]};
+    return {rows:[],anomalies:[],skippedOutOfWindow:0};
   }
 
   let dataLines;
@@ -320,10 +323,15 @@ export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",stric
   const dataset=kind==="spot"?"spot_klines":"perp_klines";
   const parsedRows=[];
   const rowAnomalies=[];
-  for(const line of dataLines){
-    const {row,anomalies}=parseKlineRow(line,{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume});
-    parsedRows.push(row);
-    rowAnomalies.push(...anomalies);
+  let skippedOutOfWindow=0;
+  for(let idx=0;idx<dataLines.length;idx++){
+    const res=parseKlineRow(dataLines[idx],{dataset,symbol,interval,intervalMs,sourceFile,strictTakerVolume,maxEndMs,rowIndex:idx+1});
+    if(res.skipped){
+      skippedOutOfWindow+=1;
+      continue;
+    }
+    parsedRows.push(res.row);
+    rowAnomalies.push(...res.anomalies);
   }
   const seq=detectKlineSequenceAnomalies(parsedRows,intervalMs,{
     dataset,
@@ -331,10 +339,10 @@ export function parseKlinesCsv({kind,symbol,interval,csvText,sourceFile="",stric
     interval,
     sourceFile
   });
-  return {rows:seq.rows,anomalies:[...rowAnomalies,...seq.anomalies]};
+  return {rows:seq.rows,anomalies:[...rowAnomalies,...seq.anomalies],skippedOutOfWindow};
 }
 
-export function parseFundingRow(line,{symbol,sourceFile=""}){
+export function parseFundingRow(line,{symbol,sourceFile="",maxEndMs=null}){
   const cols=line.split(",");
   if(cols.length!==3){
     throw codedError("INVALID_CSV",`Expected 3 funding columns, got ${cols.length}`);
@@ -347,6 +355,9 @@ export function parseFundingRow(line,{symbol,sourceFile=""}){
   const settlementSlotMs=Math.round(calcTimeMs/HOUR_MS)*HOUR_MS;
   if(Math.abs(calcTimeMs-settlementSlotMs)>MAX_FUNDING_JITTER_MS){
     throw codedError("INVALID_TIMESTAMP",`Funding calc_time jitter exceeds ${MAX_FUNDING_JITTER_MS}ms: ${calcTimeMs} vs ${settlementSlotMs}`);
+  }
+  if(Number.isFinite(maxEndMs)&&(settlementSlotMs>=maxEndMs||calcTimeMs>=maxEndMs)){
+    return null;
   }
   const fundingIntervalHours=parseStrictInt(cols[1],"funding_interval_hours");
   if(fundingIntervalHours<=0||fundingIntervalHours>24){
@@ -393,15 +404,16 @@ export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
   for(let i=1;i<deduped.length;i++){
     const prev=deduped[i-1];
     const curr=deduped[i];
-    const stepMs=curr.funding_interval_hours*HOUR_MS;
+    // Allow exchange funding-interval transitions (e.g., 8h -> 4h or 4h -> 2h) without false-positive gaps.
+    const maxStepMs=Math.max(prev.funding_interval_hours,curr.funding_interval_hours)*HOUR_MS;
     const diff=curr.settlement_slot_ms-prev.settlement_slot_ms;
-    if(stepMs>0&&diff>stepMs){
-      const missingSlots=Math.round(diff/stepMs)-1;
+    if(maxStepMs>0&&diff>maxStepMs){
+      const missingSlots=Math.round(diff/maxStepMs)-1;
       anomalies.push({
         dataset:"funding_rates",
         symbol:curr.symbol||symbol,
         interval:null,
-        event_time_ms:prev.settlement_slot_ms+stepMs,
+        event_time_ms:prev.settlement_slot_ms+maxStepMs,
         code:"FUNDING_GAP",
         detail:`Missing ${missingSlots} funding settlement(s) between ${prev.settlement_slot_ms} and ${curr.settlement_slot_ms} (interval=${curr.funding_interval_hours}h)`,
         source_file:curr.source_file||sourceFile
@@ -412,25 +424,35 @@ export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
   return {rows:deduped,anomalies};
 }
 
-export function parseFundingCsv({symbol,csvText,sourceFile=""}){
+export function parseFundingCsv({symbol,csvText,sourceFile="",maxEndMs=null}){
   const lines=splitCsvLines(csvText);
-  if(lines.length===0)return {rows:[],anomalies:[]};
+  if(lines.length===0)return {rows:[],anomalies:[],skippedOutOfWindow:0};
   if(lines[0]!==FUNDING_HEADER){
     throw codedError("UNEXPECTED_HEADER",`Expected funding header "${FUNDING_HEADER}", found: ${lines[0]}`);
   }
   const parsed=[];
+  let skippedOutOfWindow=0;
   for(const line of lines.slice(1)){
-    parsed.push(parseFundingRow(line,{symbol,sourceFile}));
+    const row=parseFundingRow(line,{symbol,sourceFile,maxEndMs});
+    if(!row){
+      skippedOutOfWindow+=1;
+      continue;
+    }
+    parsed.push(row);
   }
-  return detectFundingSequenceAnomalies(parsed,{symbol,sourceFile});
+  const seq=detectFundingSequenceAnomalies(parsed,{symbol,sourceFile});
+  return {...seq,skippedOutOfWindow};
 }
 
-export function parseMetricsRow(line,{expectedSymbol=null,sourceFile=""}){
+export function parseMetricsRow(line,{expectedSymbol=null,sourceFile="",maxEndMs=null}){
   const cols=line.split(",");
   if(cols.length!==8){
     throw codedError("INVALID_CSV",`Expected 8 metrics columns, got ${cols.length}`);
   }
   const createTimeMs=parseUtcDateTime(cols[0]);
+  if(Number.isFinite(maxEndMs)&&createTimeMs>=maxEndMs){
+    return null;
+  }
   const symbol=cols[1].trim();
   if(!/^[A-Z0-9]{1,20}USDT$/.test(symbol)){
     throw codedError("INVALID_SYMBOL",`Invalid metrics symbol: ${symbol}`);
@@ -451,16 +473,21 @@ export function parseMetricsRow(line,{expectedSymbol=null,sourceFile=""}){
   };
 }
 
-export function parseMetricsCsv({symbol,csvText,sourceFile=""}){
+export function parseMetricsCsv({symbol,csvText,sourceFile="",maxEndMs=null}){
   const lines=splitCsvLines(csvText);
-  if(lines.length===0)return {rows:[],anomalies:[]};
+  if(lines.length===0)return {rows:[],anomalies:[],skippedOutOfWindow:0};
   if(lines[0]!==METRICS_HEADER){
     throw codedError("UNEXPECTED_HEADER",`Expected metrics header "${METRICS_HEADER}", found: ${lines[0]}`);
   }
   const byTime=new Map();
   const anomalies=[];
+  let skippedOutOfWindow=0;
   for(const line of lines.slice(1)){
-    const row=parseMetricsRow(line,{expectedSymbol:symbol,sourceFile});
+    const row=parseMetricsRow(line,{expectedSymbol:symbol,sourceFile,maxEndMs});
+    if(!row){
+      skippedOutOfWindow+=1;
+      continue;
+    }
     if(byTime.has(row.create_time_ms)){
       anomalies.push({
         dataset:"oi_metrics_raw",
@@ -476,5 +503,5 @@ export function parseMetricsCsv({symbol,csvText,sourceFile=""}){
     byTime.set(row.create_time_ms,row);
   }
   const rows=[...byTime.values()].sort((a,b)=>a.create_time_ms-b.create_time_ms);
-  return {rows,anomalies};
+  return {rows,anomalies,skippedOutOfWindow};
 }

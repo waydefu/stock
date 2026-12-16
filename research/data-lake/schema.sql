@@ -230,15 +230,7 @@ LEFT JOIN LATERAL (
   SELECT
     CASE
       WHEN COUNT(*) > 0
-       AND NOT EXISTS (
-         SELECT 1
-         FROM ingest_anomalies a
-         WHERE a.code = 'FUNDING_GAP'
-           AND a.interval IS NULL
-           AND a.symbol = b.symbol
-           AND a.event_time_ms >= b.open_time_ms
-           AND a.event_time_ms <= b.close_time_ms
-       )
+       AND SUM(f2.funding_interval_hours) * 3600000 >= (b.close_time_ms - b.open_time_ms + 1)
       THEN SUM(f2.last_funding_rate)
       ELSE NULL
     END AS funding_settled_in_bar
@@ -386,14 +378,6 @@ LEFT JOIN LATERAL (
     CASE
       WHEN COUNT(*) > 0
        AND SUM(f2.funding_interval_hours) * 3600000 >= (b.close_time_ms - b.open_time_ms + 1)
-       AND NOT EXISTS (
-         SELECT 1
-         FROM ingest_anomalies a
-         WHERE a.code IN ('FUNDING_GAP', 'FUNDING_INCOMPLETE_DAY')
-           AND a.symbol = b.symbol
-           AND a.event_time_ms >= b.open_time_ms
-           AND a.event_time_ms <= b.close_time_ms
-       )
       THEN SUM(f2.last_funding_rate)
       ELSE NULL
     END AS funding_settled_in_bar

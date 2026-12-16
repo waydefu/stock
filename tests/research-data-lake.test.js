@@ -1488,3 +1488,184 @@ test("26. JUPUSDT & SYRUPUSDT never falsely excluded as leveraged tokens AND 4h-
     rmSync(tmp,{recursive:true,force:true});
   }
 });
+
+test("27. Locked ingest never unzips or leaks prices from corrupted holdout archives",t=>{
+  // Even on non-holdout OHLC error, csv.js must not echo raw CSV price payload
+  assert.throws(
+    ()=>parseKlinesCsv({kind:"spot",symbol:"BTCUSDT",interval:"4h",csvText:`${Date.UTC(2024,0,1,0,0,0)},100,100,100,93871.23,10,${Date.UTC(2024,0,1,4,0,0)-1},1000,5,5,500,0\n`}),
+    err=>err.code==="INVALID_OHLC"&&!err.message.includes("93871.23")
+  );
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-corrupt-holdout-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const writeArchived=(relPath,csvName,csvText)=>{
+      const z=buildSingleEntryZip(csvName,csvText);
+      const hex=createHash("sha256").update(z).digest("hex");
+      const full=join(rawDir,relPath);
+      mkdirSync(dirname(full),{recursive:true});
+      writeFileSync(full,z);
+      writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+    };
+
+    const tVal=Date.UTC(2024,11,31,0,0,0);
+    const tHold=Date.UTC(2025,0,1,0,0,0);
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-12.zip","BTCUSDT-4h-2024-12.csv",
+      `${tVal},93000,94000,92500,93500,100,${tVal+INTERVAL_MS["4h"]-1},9350000,500,50,4675000,0\n`
+    );
+    // Corrupted holdout bar (close=93871.23 > high=100) with valid ZIP checksum
+    writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2025-01.zip","BTCUSDT-4h-2025-01.csv",
+      `${tHold},100,100,100,93871.23,10,${tHold+INTERVAL_MS["4h"]-1},1000,5,5,500,0\n`
+    );
+
+    // Locked ingest MUST succeed (0 exit), ingest only the 1 validation bar, and never parse or leak holdout prices
+    const res=ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:false});
+    assert.equal(res.counts.spot_klines,1);
+    const rows=runDuckdbSql(dbPath,"SELECT spot_close FROM aligned_4h_panel;",{json:true});
+    assert.deepEqual(rows.map(r=>r.spot_close),[93500]);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("28. Future funding settlement or interval transition never rewrites already-closed 4h bar funding_settled_in_bar",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-funding-causal-"));
+  try{
+    // Part A: SOLUSDT-like interval switch (00:00 at 8h -> 04:00 switches to 2h) must NOT alter 00:00-03:59:59.999 bar!
+    const t0=Date.UTC(2022,10,10,0,0,0);
+    const t4=Date.UTC(2022,10,10,4,0,0);
+    const runSol=(name,fundLines)=>{
+      const dir=join(tmp,name);
+      const rawDir=join(dir,"raw");
+      const dbPath=join(dir,"lake.duckdb");
+      const writeArchived=(relPath,csvName,csvText)=>{
+        const z=buildSingleEntryZip(csvName,csvText);
+        const hex=createHash("sha256").update(z).digest("hex");
+        const full=join(rawDir,relPath);
+        mkdirSync(dirname(full),{recursive:true});
+        writeFileSync(full,z);
+        writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+      };
+      writeArchived("data/spot/monthly/klines/SOLUSDT/4h/SOLUSDT-4h-2022-11.zip","SOLUSDT-4h-2022-11.csv",
+        `${t0},15,16,14,15.5,1000,${t0+INTERVAL_MS["4h"]-1},15500,100,500,7750,0\n`
+      );
+      writeArchived("data/futures/um/monthly/fundingRate/SOLUSDT/SOLUSDT-fundingRate-2022-11.zip","SOLUSDT-fundingRate-2022-11.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",...fundLines].join("\n")+"\n"
+      );
+      ingestDataLake({config:CONFIG,dataDir:dir,dbPath,splitsLock:SPLITS_LOCK});
+      return runDuckdbSql(dbPath,"SELECT funding_settled_in_bar FROM aligned_4h_panel WHERE symbol='SOLUSDT';",{json:true})[0].funding_settled_in_bar;
+    };
+    const withoutNext=runSol("sol-a",[`${t0},8,-0.02`]);
+    const withNextSwitch=runSol("sol-b",[`${t0},8,-0.02`,`${t4+11},2,-0.01`]);
+    assert.ok(Math.abs(withoutNext-(-0.02))<1e-12);
+    assert.ok(Math.abs(withNextSwitch-(-0.02))<1e-12);
+
+    // Part B: Cross-holdout hourly funding (20:00..23:59:59.999) is strictly invariant to unlocking 2025-01-01 00:00
+    const b20=Date.UTC(2024,11,31,20,0,0);
+    const t20=Date.UTC(2024,11,31,20,0,0);
+    const t21=Date.UTC(2024,11,31,21,0,0);
+    const t22=Date.UTC(2024,11,31,22,0,0);
+    const t23=Date.UTC(2024,11,31,23,0,0);
+    const tNext=Date.UTC(2025,0,1,0,0,0);
+    const runBoundary=(name,decLines,unlock)=>{
+      const dir=join(tmp,name);
+      const rawDir=join(dir,"raw");
+      const dbPath=join(dir,"lake.duckdb");
+      const writeArchived=(relPath,csvName,csvText)=>{
+        const z=buildSingleEntryZip(csvName,csvText);
+        const hex=createHash("sha256").update(z).digest("hex");
+        const full=join(rawDir,relPath);
+        mkdirSync(dirname(full),{recursive:true});
+        writeFileSync(full,z);
+        writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+      };
+      writeArchived("data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-12.zip","BTCUSDT-4h-2024-12.csv",
+        `${b20},93000,94000,92500,93500,100,${b20+INTERVAL_MS["4h"]-1},9350000,500,50,4675000,0\n`
+      );
+      writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-12.zip","BTCUSDT-fundingRate-2024-12.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",...decLines].join("\n")+"\n"
+      );
+      writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2025-01.zip","BTCUSDT-fundingRate-2025-01.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",`${tNext},1,0.001`].join("\n")+"\n"
+      );
+      ingestDataLake({config:CONFIG,dataDir:dir,dbPath,splitsLock:SPLITS_LOCK,unlockHoldout:unlock});
+      return runDuckdbSql(dbPath,`SELECT funding_settled_in_bar FROM aligned_4h_panel WHERE open_time_ms=${b20};`,{json:true})[0].funding_settled_in_bar;
+    };
+    const fullLocked=runBoundary("b-full-l",[`${t20},1,0.001`,`${t21},1,0.001`,`${t22},1,0.001`,`${t23},1,0.001`],false);
+    const fullUnlocked=runBoundary("b-full-u",[`${t20},1,0.001`,`${t21},1,0.001`,`${t22},1,0.001`,`${t23},1,0.001`],true);
+    const missLocked=runBoundary("b-miss-l",[`${t20},1,0.001`,`${t21},1,0.001`,`${t22},1,0.001`],false);
+    const missUnlocked=runBoundary("b-miss-u",[`${t20},1,0.001`,`${t21},1,0.001`,`${t22},1,0.001`],true);
+    assert.ok(Math.abs(fullLocked-0.004)<1e-12);
+    assert.ok(Math.abs(fullUnlocked-0.004)<1e-12);
+    assert.equal(missLocked,null);
+    assert.equal(missUnlocked,null);
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("29. Mid-month MATICUSDT migration (2024-09-10T03:00Z) terminates SELECTED status for subsequent perp-only bars",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-matic-midmonth-"));
+  try{
+    const rawDir=join(tmp,"raw");
+    const dbPath=join(tmp,"lake.duckdb");
+    const writeArchived=(relPath,csvName,csvText)=>{
+      const z=buildSingleEntryZip(csvName,csvText);
+      const hex=createHash("sha256").update(z).digest("hex");
+      const full=join(rawDir,relPath);
+      mkdirSync(dirname(full),{recursive:true});
+      writeFileSync(full,z);
+      writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+    };
+
+    // 2024-05..2024-08 daily spot so MATICUSDT is SELECTED on 2024-09-01
+    for(const [y,m] of [[2024,5],[2024,6],[2024,7],[2024,8]]){
+      const days=new Date(Date.UTC(y,m,0)).getUTCDate();
+      const lines=[];
+      for(let d=1;d<=days;d++){
+        const open=Date.UTC(y,m-1,d,0,0,0);
+        lines.push(`${open},0.5,0.52,0.48,0.5,20000000,${open+INTERVAL_MS["1d"]-1},10000000,5000,10000000,5000000,0`);
+      }
+      const ym=`${y}-${String(m).padStart(2,"0")}`;
+      writeArchived(`data/spot/monthly/klines/MATICUSDT/1d/MATICUSDT-1d-${ym}.zip`,`MATICUSDT-1d-${ym}.csv`,lines.join("\n")+"\n");
+    }
+
+    const tPre=Date.UTC(2024,8,9,20,0,0); // 2024-09-09 20:00..23:59:59.999 (spot + perp)
+    const tPost=Date.UTC(2024,8,10,4,0,0); // 2024-09-10 04:00..07:59:59.999 (perp ONLY after 03:00Z migration!)
+    writeArchived("data/spot/monthly/klines/MATICUSDT/4h/MATICUSDT-4h-2024-09.zip","MATICUSDT-4h-2024-09.csv",
+      `${tPre},0.38,0.39,0.37,0.3822,100000,${tPre+INTERVAL_MS["4h"]-1},38220,500,50000,19110,0\n`
+    );
+    writeArchived("data/futures/um/monthly/klines/MATICUSDT/4h/MATICUSDT-4h-2024-09.zip","MATICUSDT-4h-2024-09.csv",[
+      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+      `${tPre},0.38,0.39,0.37,0.3822,100000,${tPre+INTERVAL_MS["4h"]-1},38220,500,50000,19110,0`,
+      `${tPost},0.383,0.386,0.381,0.3846,100000,${tPost+INTERVAL_MS["4h"]-1},38460,500,50000,19230,0`
+    ].join("\n")+"\n");
+
+    ingestDataLake({config:CONFIG,dataDir:tmp,dbPath,splitsLock:SPLITS_LOCK});
+    const rows=runDuckdbSql(
+      dbPath,
+      "SELECT open_time_ms, spot_close, perp_close, universe_status FROM aligned_4h_panel WHERE symbol='MATICUSDT' ORDER BY open_time_ms;",
+      {json:true}
+    );
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].spot_close,0.3822);
+    assert.equal(rows[0].universe_status,"SELECTED");
+    assert.equal(rows[1].spot_close,null);
+    assert.equal(rows[1].perp_close,0.3846);
+    assert.equal(rows[1].universe_status,"MIGRATED");
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});

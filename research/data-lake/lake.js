@@ -161,8 +161,16 @@ export function computeUniverseMembership({dailyKlines,config,months}){
 
       const relaunchTag=Number.isFinite(relaunchedAtMs)?`${symbol}#relaunch-${lc.relaunched_at_iso.slice(0,10)}`:symbol;
       const assetId=isPostRelaunchMonth?relaunchTag:symbol;
+      const migratedAtMs=lc?.migrated_to&&lc?.migrated_at_iso?Date.parse(lc.migrated_at_iso):NaN;
+      const hasMidMonthMigration=Number.isFinite(migratedAtMs)&&migratedAtMs>monthStartMs&&migratedAtMs<nextMonthStartMs;
+      const delistedAtMs=lc?.delisted_at_iso?Date.parse(lc.delisted_at_iso):NaN;
+      const hasMidMonthDelisting=Number.isFinite(delistedAtMs)&&delistedAtMs>monthStartMs&&delistedAtMs<nextMonthStartMs;
+
       const effectiveFromMs=monthStartMs;
-      const effectiveToMs=hasMidMonthRelaunch?relaunchedAtMs:nextMonthStartMs;
+      let effectiveToMs=nextMonthStartMs;
+      if(hasMidMonthRelaunch)effectiveToMs=Math.min(effectiveToMs,relaunchedAtMs);
+      if(hasMidMonthMigration)effectiveToMs=Math.min(effectiveToMs,migratedAtMs);
+      if(hasMidMonthDelisting)effectiveToMs=Math.min(effectiveToMs,delistedAtMs);
 
       // Mid-month relaunch creates a distinct asset segment starting at relaunchedAtMs with 0 prior days -> EXCLUDED.
       if(hasMidMonthRelaunch){
@@ -199,6 +207,33 @@ export function computeUniverseMembership({dailyKlines,config,months}){
         daysPresent+=predTrailingRows.length;
       }
       const listedDays=(monthStartMs-effectiveListedAtMs)/DAY_MS;
+
+      // Mid-month migration or delisting terminates spot eligibility immediately at the exact UTC halt timestamp.
+      if(hasMidMonthMigration){
+        nonCandidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          effective_from_ms:migratedAtMs,
+          effective_to_ms:nextMonthStartMs,
+          asset_id:assetId,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"MIGRATED",
+          alias_of:aliasOf
+        });
+      }else if(hasMidMonthDelisting){
+        nonCandidates.push({
+          as_of_month:asOfMonth,
+          symbol,
+          effective_from_ms:delistedAtMs,
+          effective_to_ms:nextMonthStartMs,
+          asset_id:assetId,
+          trailing_30d_quote_vol_usdt:trailingQuoteVol,
+          listed_at_ms:effectiveListedAtMs,
+          status:"DELISTED",
+          alias_of:aliasOf
+        });
+      }
 
       const isMigrated=Boolean(
         lc?.migrated_to&&(
@@ -303,20 +338,28 @@ function collectRawZipFiles(rawDir){
   return files.sort();
 }
 
+function periodStartMsFromMonth(yearStr,monthStr){
+  return Date.UTC(Number(yearStr),Number(monthStr)-1,1);
+}
+
+function periodStartMsFromDay(yearStr,monthStr,dayStr){
+  return Date.UTC(Number(yearStr),Number(monthStr)-1,Number(dayStr));
+}
+
 function classifyRawFile(relPath){
   const norm=relPath.replaceAll("\\","/");
   let m;
-  if((m=norm.match(/^data\/spot\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-\d{4}-\d{2}\.zip$/))){
-    return {dataset:"spot_klines",symbol:m[1],interval:m[2]};
+  if((m=norm.match(/^data\/spot\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-(\d{4})-(\d{2})\.zip$/))){
+    return {dataset:"spot_klines",symbol:m[1],interval:m[2],periodStartMs:periodStartMsFromMonth(m[3],m[4])};
   }
-  if((m=norm.match(/^data\/futures\/um\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-\d{4}-\d{2}\.zip$/))){
-    return {dataset:"perp_klines",symbol:m[1],interval:m[2]};
+  if((m=norm.match(/^data\/futures\/um\/monthly\/klines\/([A-Z0-9]+)\/(4h|1d)\/\1-\2-(\d{4})-(\d{2})\.zip$/))){
+    return {dataset:"perp_klines",symbol:m[1],interval:m[2],periodStartMs:periodStartMsFromMonth(m[3],m[4])};
   }
-  if((m=norm.match(/^data\/futures\/um\/monthly\/fundingRate\/([A-Z0-9]+)\/\1-fundingRate-\d{4}-\d{2}\.zip$/))){
-    return {dataset:"funding_rates",symbol:m[1],interval:null};
+  if((m=norm.match(/^data\/futures\/um\/monthly\/fundingRate\/([A-Z0-9]+)\/\1-fundingRate-(\d{4})-(\d{2})\.zip$/))){
+    return {dataset:"funding_rates",symbol:m[1],interval:null,periodStartMs:periodStartMsFromMonth(m[2],m[3])};
   }
-  if((m=norm.match(/^data\/futures\/um\/daily\/metrics\/([A-Z0-9]+)\/\1-metrics-\d{4}-\d{2}-\d{2}\.zip$/))){
-    return {dataset:"oi_metrics_raw",symbol:m[1],interval:null};
+  if((m=norm.match(/^data\/futures\/um\/daily\/metrics\/([A-Z0-9]+)\/\1-metrics-(\d{4})-(\d{2})-(\d{2})\.zip$/))){
+    return {dataset:"oi_metrics_raw",symbol:m[1],interval:null,periodStartMs:periodStartMsFromDay(m[2],m[3],m[4])};
   }
   return null;
 }
@@ -410,6 +453,7 @@ export function ingestDataLake({
   const anomalies=[];
   let classifiedCount=0;
   let totalRawRows=0;
+  let skippedOutOfWindowCount=0;
 
   for(const zipPath of zipFiles){
     const relPath=zipPath.slice(rawDir.length+1).replaceAll("\\","/");
@@ -431,6 +475,12 @@ export function ingestDataLake({
       }
     }
 
+    // Never unzip or parse archives whose period starts at or past effectiveUpperMs (sealed holdout / post-window).
+    if(Number.isFinite(meta.periodStartMs)&&meta.periodStartMs>=effectiveUpperMs){
+      skippedOutOfWindowCount+=1;
+      continue;
+    }
+
     const {content}=extractSingleFileZip(zipBuf);
     const csvText=content.toString("utf8");
 
@@ -441,15 +491,16 @@ export function ingestDataLake({
         symbol:meta.symbol,
         interval:meta.interval,
         csvText,
-        sourceFile:relPath
+        sourceFile:relPath,
+        maxEndMs:effectiveUpperMs
       });
-      totalRawRows+=parsed.rows.length;
-      const visible=parsed.rows.filter(r=>r.open_time_ms<effectiveUpperMs&&r.close_time_ms<effectiveUpperMs);
+      totalRawRows+=parsed.rows.length+(parsed.skippedOutOfWindow||0);
+      skippedOutOfWindowCount+=parsed.skippedOutOfWindow||0;
       const target=meta.dataset==="spot_klines"?spotByKey:perpByKey;
       const key=`${meta.symbol}|${meta.interval}`;
-      if(visible.length>0){
+      if(parsed.rows.length>0){
         if(!target.has(key))target.set(key,[]);
-        target.get(key).push(...visible);
+        target.get(key).push(...parsed.rows);
       }
       for(const a of parsed.anomalies){
         if(a.code!=="KLINE_GAP"&&(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs)){
@@ -460,13 +511,14 @@ export function ingestDataLake({
       const parsed=parseFundingCsv({
         symbol:meta.symbol,
         csvText,
-        sourceFile:relPath
+        sourceFile:relPath,
+        maxEndMs:effectiveUpperMs
       });
-      totalRawRows+=parsed.rows.length;
-      const visible=parsed.rows.filter(r=>r.settlement_slot_ms<effectiveUpperMs&&r.calc_time_ms<effectiveUpperMs);
-      if(visible.length>0){
+      totalRawRows+=parsed.rows.length+(parsed.skippedOutOfWindow||0);
+      skippedOutOfWindowCount+=parsed.skippedOutOfWindow||0;
+      if(parsed.rows.length>0){
         if(!fundingBySymbol.has(meta.symbol))fundingBySymbol.set(meta.symbol,[]);
-        fundingBySymbol.get(meta.symbol).push(...visible);
+        fundingBySymbol.get(meta.symbol).push(...parsed.rows);
       }
       for(const a of parsed.anomalies){
         if(a.code!=="FUNDING_GAP"&&(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs)){
@@ -477,11 +529,12 @@ export function ingestDataLake({
       const parsed=parseMetricsCsv({
         symbol:meta.symbol,
         csvText,
-        sourceFile:relPath
+        sourceFile:relPath,
+        maxEndMs:effectiveUpperMs
       });
-      totalRawRows+=parsed.rows.length;
-      const visible=parsed.rows.filter(r=>r.create_time_ms<effectiveUpperMs);
-      oiRawRows.push(...visible);
+      totalRawRows+=parsed.rows.length+(parsed.skippedOutOfWindow||0);
+      skippedOutOfWindowCount+=parsed.skippedOutOfWindow||0;
+      oiRawRows.push(...parsed.rows);
       for(const a of parsed.anomalies){
         if(a.event_time_ms===null||a.event_time_ms===undefined||a.event_time_ms<effectiveUpperMs){
           anomalies.push(a);
@@ -490,7 +543,7 @@ export function ingestDataLake({
     }
   }
 
-  if(classifiedCount===0||totalRawRows===0){
+  if(classifiedCount===0||(totalRawRows===0&&skippedOutOfWindowCount===0)){
     throw codedError(
       "NO_RAW_DATA",
       `No recognized Binance Vision records parsed from ${rawDir} (zips=${zipFiles.length}, classified=${classifiedCount}, rows=${totalRawRows})`
@@ -574,7 +627,7 @@ export function ingestDataLake({
   if(totalVisibleRows===0){
     throw codedError(
       "HOLDOUT_LOCKED",
-      `All ${totalRawRows} parsed records fall at or past locked split boundary (${new Date(effectiveUpperMs).toISOString()}); pass --unlock-holdout to ingest LOCKED_HOLDOUT`
+      `All ${totalRawRows+skippedOutOfWindowCount} parsed record(s)/archive(s) fall at or past locked split boundary (${new Date(effectiveUpperMs).toISOString()}); pass --unlock-holdout to ingest LOCKED_HOLDOUT`
     );
   }
 
