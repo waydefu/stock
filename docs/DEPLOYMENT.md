@@ -3,7 +3,7 @@
 Web（Pages）、Windows x64（portable EXE、NSIS setup EXE）、Android ARM64（debug APK）使用同一份 stage:web 白名單輸出 dist/，不打包 archive、tests、docs、配置秘密或交易權限。Tauri 2 容器無 plugin、invoke handler、外部頁面、網路連線能力配置；本版只展示離線 PAPER/OFF。
 
 ## Actions
-- PR 與 main push 執行 Native packages；兩平台獨立 runner，失敗不吞掉。Actions artifacts 保留 14 日，含原始建置解析的 npm/Cargo lock 與 SHA256SUMS。
+- PR 與 main push 僅於前端、Tauri、打包腳本或 npm／lock 設定變更時自動執行 Native packages（ADR 0007 路徑過濾；純 `research/` 或後端變更略過原生建置，並保留 `workflow_dispatch` 手動觸發）；兩平台獨立 runner，失敗不吞掉。Actions artifacts 保留 14 日，含原始建置解析的 npm/Cargo lock 與 SHA256SUMS。
 - Windows x64 目標 MSVC，EXE 未做 Authenticode 簽章；安裝器需 WebView2。Android aarch64-linux-android 目標，APK debug key 由建置環境產生，apksigner 及 ELF ABI 路徑檢查，不代表實機啟動。不同 debug key 可能無法覆蓋安裝。
 - 自動 tag 發布暫停：Native workflow 僅唯讀建置及上傳 preview artifacts，無 contents:write。待可信發布工作、tag 保護、完整鎖定、簽章與真機證據後另案恢復；Web 仍由 Pages workflow 自動部署。
 - npm lock 已從兩平台相同解析結果固定，native CI 使用 npm ci。Cargo 已匯入 ADR 0003 的完整已驗證 lockfile，固定 LF，使用 cargo metadata --locked 與 Tauri runner --locked，並保留 SHA-256 前後檢查；同提交原生 CI 尚待驗證。正式發布前仍須 Gradle 依賴鎖與驗證、固定工具鏈、SBOM、簽章及真機測試。
@@ -25,7 +25,7 @@ npm run native:android -- -- --locked
 首次 Android Gradle 專案由固定 CLI 生成，不納入目前 repo；正式版本需固定生成成果或驗證等價。不得把手機當可靠 24/7 交易服務。
 
 ## 驗收
-1. 相同 commit 的 Quality、Browser E2E、CodeQL、Native packages 均有證據。
+1. 相同 commit 的 Quality、Browser E2E、CodeQL 均有證據；凡涉前端／Tauri／打包／發行驗收之提交（或手動觸發發行審查），同 commit 亦須具備 Native packages 證據。
 2. 下載 EXE、setup EXE、APK，驗證 SHA-256；Windows 檢查 PE 與安裝/啟動、Android 檢查 package id、arm64-v8a、簽章、安裝/啟動；操作 fixture 通過與拒絕。
 3. 真機離線啟動、PAPER/OFF、資料缺失、重啟、安全界面與原封存隔離。若未完成，不宣稱可安裝或已測。
 4. 交易/AI/常駐服務仍是獨立後續開發，不能因 native bundle 通過視為交易服務可用。

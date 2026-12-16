@@ -10,7 +10,7 @@ Node.js 24、零 runtime 依賴。
 - `npm run e2e`：需另裝 Playwright 與 Chromium，CI 安裝。
 
 ## 跨平台交付
-同一份 UI 可由 GitHub Pages、Tauri Windows EXE/NSIS、Android ARM64 debug APK 使用。Native packages 在 PR/main 建置測試 artifact；自動 tag 發布已暫停。正式簽章、依賴鎖定及真機驗收待完成。詳見 [部署與發行規格](docs/DEPLOYMENT.md)。
+同一份 UI 可由 GitHub Pages、Tauri Windows EXE/NSIS、Android ARM64 debug APK 使用。Native packages 於前端／Tauri／打包或依賴設定變更時自動建置測試 artifact（亦支援手動 `workflow_dispatch`；純 `research/` 變更依 ADR 0007 略過原生打包）；自動 tag 發布已暫停。正式簽章、依賴鎖定及真機驗收待完成。詳見 [部署與發行規格](docs/DEPLOYMENT.md)。
 
 ## 文件
 - [專案狀態](docs/PROJECT_STATUS.md)｜唯一現況來源

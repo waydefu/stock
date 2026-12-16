@@ -21,10 +21,18 @@ export function validateResearchSource(path,source){
   }
 }
 
+function stripJsComments(source){
+  return source.replace(
+    /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+    m=>(m.startsWith("/*")||m.startsWith("//"))?" ":m
+  );
+}
+
 export function assertNoResearchImport(path,source){
+  const stripped=stripJsComments(source);
   assert.doesNotMatch(
-    source,
-    /(?:\bfrom\s+|\bimport\s+|\bimport\s*\(|\brequire\s*\()\s*["'][^"']*(?:^|\/)research(?:\/|["'])/,
+    stripped,
+    /(?:\bfrom\s+|\bimport\s+|\bimport\s*\(\s*|\brequire\s*\(\s*)["'`][^"'`]*(?:^|\/)research(?:\/|["'`])/,
     `Production file must not import research/: ${path}`
   );
 }
@@ -57,15 +65,21 @@ test("research/ is excluded from WEB_ASSETS and never imported by js/ or server/
   }
 });
 
-test("assertNoResearchImport rejects side-effect, named, and dynamic research imports",()=>{
+test("assertNoResearchImport rejects side-effect, named, commented, and dynamic research imports",()=>{
   const badImports=[
     'import "../research/init.js";',
+    'import /* comment */ "../research/init.mjs";',
     'import { x } from "../research/foo.js";',
-    'import("../research/bar.js")'
+    'import { x } from /* benign comment */ "../../research/review-marker.mjs";',
+    'export { y } from // line comment\n "../research/bar.js";',
+    'import(/* comment */ "../research/bar.js")',
+    'import(`../research/bar.js`)',
+    'require(/* comment */ "../research/baz.cjs")'
   ];
   for(const snippet of badImports){
     assert.throws(()=>assertNoResearchImport("js/bad.js",snippet),`Expected failure for: ${snippet}`);
   }
+  assertNoResearchImport("server/ok.js",'import { x } from "./contract.js"; // https://example.com/research/doc');
 });
 
 test("all existing research source/SQL/config files (excluding research/data/) pass redline validator",()=>{
@@ -117,6 +131,7 @@ test("native.yml retains workflow_dispatch and enforces frontend/native path fil
     "index.html",
     "package.json",
     "package-lock.json",
+    ".npmrc",
     ".gitattributes",
     "scripts/module-contract.js",
     ".github/workflows/native.yml"
