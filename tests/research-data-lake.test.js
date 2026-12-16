@@ -1669,3 +1669,186 @@ test("29. Mid-month MATICUSDT migration (2024-09-10T03:00Z) terminates SELECTED 
     rmSync(tmp,{recursive:true,force:true});
   }
 });
+
+test("30. SOLUSDT 2022-11-09 8h->4h interval switch: removing 20:00 returns NULL and logs FUNDING_GAP",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-sol-switch-"));
+  try{
+    const d09=Date.UTC(2022,10,9,0,0,0);
+    const d10=Date.UTC(2022,10,10,0,0,0);
+    const runCase=(name,fundingRows)=>{
+      const dir=join(tmp,name);
+      const rawDir=join(dir,"raw");
+      const dbPath=join(dir,"lake.duckdb");
+      const writeArchived=(relPath,csvName,csvText)=>{
+        const z=buildSingleEntryZip(csvName,csvText);
+        const hex=createHash("sha256").update(z).digest("hex");
+        const full=join(rawDir,relPath);
+        mkdirSync(dirname(full),{recursive:true});
+        writeFileSync(full,z);
+        writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+      };
+      writeArchived("data/spot/monthly/klines/SOLUSDT/1d/SOLUSDT-1d-2022-11.zip","SOLUSDT-1d-2022-11.csv",[
+        `${d09},20,21,15,16,100000,${d09+INTERVAL_MS["1d"]-1},1600000,1000,50000,800000,0`,
+        `${d10},16,18,13,17,100000,${d10+INTERVAL_MS["1d"]-1},1700000,1000,50000,850000,0`
+      ].join("\n")+"\n");
+      writeArchived("data/futures/um/monthly/fundingRate/SOLUSDT/SOLUSDT-fundingRate-2022-11.zip","SOLUSDT-fundingRate-2022-11.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",...fundingRows].join("\n")+"\n"
+      );
+      ingestDataLake({config:CONFIG,dataDir:dir,dbPath,splitsLock:SPLITS_LOCK});
+      const r09=runDuckdbSql(dbPath,`SELECT funding_settled_in_bar FROM aligned_1d_panel WHERE open_time_ms=${d09};`,{json:true})[0];
+      const gaps09=runDuckdbSql(
+        dbPath,
+        `SELECT code, event_time_ms FROM ingest_anomalies WHERE code='FUNDING_GAP' AND event_time_ms>=${d09} AND event_time_ms<${d10};`,
+        {json:true}
+      );
+      return {settled09:r09.funding_settled_in_bar,gaps09};
+    };
+
+    const full=runCase("full",[
+      `${Date.UTC(2022,10,9,0,0,0)},8,-0.0075`,
+      `${Date.UTC(2022,10,9,8,0,0)+13},8,-0.0075`,
+      `${Date.UTC(2022,10,9,16,0,0)+4},8,-0.015`,
+      `${Date.UTC(2022,10,9,20,0,0)+18},4,-0.02`,
+      `${Date.UTC(2022,10,10,0,0,0)+6},4,-0.02`
+    ]);
+    assert.ok(Math.abs(full.settled09-(-0.05))<1e-12);
+    assert.equal(full.gaps09.length,0);
+
+    const missing20=runCase("missing20",[
+      `${Date.UTC(2022,10,9,0,0,0)},8,-0.0075`,
+      `${Date.UTC(2022,10,9,8,0,0)+13},8,-0.0075`,
+      `${Date.UTC(2022,10,9,16,0,0)+4},8,-0.015`,
+      `${Date.UTC(2022,10,10,0,0,0)+6},4,-0.02`
+    ]);
+    assert.equal(missing20.settled09,null);
+    assert.equal(missing20.gaps09.length,1);
+    assert.equal(missing20.gaps09[0].event_time_ms,Date.UTC(2022,10,9,20,0,0));
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("31. WAL redo recovers interrupted re-download between checksum rename and zip rename (and fails closed if .tmp missing)",async()=>{
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-wal-redo-"));
+  try{
+    const makeZip=(name,row)=>{
+      const z=buildSingleEntryZip(name,row);
+      const hex=createHash("sha256").update(z).digest("hex");
+      return {z,hex,sum:`${hex}  ${name.replace(".csv",".zip")}\n`};
+    };
+    const janOld=makeZip("BTCUSDT-4h-2024-01.csv",`${Date.UTC(2024,0,1,0,0,0)},50,55,49,54,10,${Date.UTC(2024,0,1,4,0,0)-1},540,50,5,270,0\n`);
+    const janNew=makeZip("BTCUSDT-4h-2024-01.csv",`${Date.UTC(2024,0,1,0,0,0)},100,105,99,104,10,${Date.UTC(2024,0,1,4,0,0)-1},1040,50,5,520,0\n`);
+    const feb=makeZip("BTCUSDT-4h-2024-02.csv",`${Date.UTC(2024,1,1,0,0,0)},104,108,103,107,10,${Date.UTC(2024,1,1,4,0,0)-1},1070,50,5,535,0\n`);
+    const relJan="data/spot/monthly/klines/BTCUSDT/4h/BTCUSDT-4h-2024-01.zip";
+
+    // Case A: Crash after renameSync(tmpSum, checksumPath) and BEFORE renameSync(tmpZip, zipPath) -> tmpZip is present -> WAL redo recovers atomically!
+    const redoDir=join(tmp,"redo");
+    const fullJan=join(redoDir,"raw",relJan);
+    mkdirSync(dirname(fullJan),{recursive:true});
+    writeFileSync(fullJan,janOld.z);        // stale v1 zip still on disk
+    writeFileSync(`${fullJan}.tmp`,janNew.z); // new v2 zip waiting in .tmp
+    writeFileSync(`${fullJan}.CHECKSUM`,janNew.sum); // new v2 checksum already renamed
+    writeFileSync(join(redoDir,".manifest.journal.ndjson"),JSON.stringify({
+      dataset:"spot_klines",symbol:"BTCUSDT",interval:"4h",period:"2024-01",
+      status:"VERIFIED",sha256:janNew.hex,bytes:janNew.z.length,rel_path:relJan
+    })+"\n");
+
+    const res=await fetchDataLake({
+      config:CONFIG,dataDir:redoDir,symbols:["BTCUSDT"],intervals:["4h"],
+      fromMonth:"2024-02",toMonth:"2024-02",skipMetrics:true,
+      fetchImpl:async url=>{
+        if(!url.includes("/spot/"))return new Response("Not Found",{status:404});
+        return new Response(url.endsWith(".CHECKSUM")?feb.sum:feb.z,{status:200});
+      }
+    });
+    assert.equal(res.manifest.counts.verified,2);
+    if(hasDuckdb){
+      const dbPath=join(redoDir,"lake.duckdb");
+      const ing=ingestDataLake({config:CONFIG,dataDir:redoDir,dbPath,splitsLock:SPLITS_LOCK});
+      assert.equal(ing.counts.spot_klines,2);
+      const closes=runDuckdbSql(dbPath,"SELECT spot_close FROM aligned_4h_panel ORDER BY open_time_ms;",{json:true}).map(r=>r.spot_close);
+      assert.deepEqual(closes,[104,107]);
+    }
+
+    // Case B: Same mismatch WITHOUT .tmp -> MUST fail closed with INVALID_CHECKSUM instead of writing broken manifest
+    const corruptDir=join(tmp,"corrupt");
+    const corruptJan=join(corruptDir,"raw",relJan);
+    mkdirSync(dirname(corruptJan),{recursive:true});
+    writeFileSync(corruptJan,janOld.z);
+    writeFileSync(`${corruptJan}.CHECKSUM`,janNew.sum);
+    writeFileSync(join(corruptDir,".manifest.journal.ndjson"),JSON.stringify({
+      dataset:"spot_klines",symbol:"BTCUSDT",interval:"4h",period:"2024-01",
+      status:"VERIFIED",sha256:janNew.hex,bytes:janNew.z.length,rel_path:relJan
+    })+"\n");
+
+    await assert.rejects(
+      ()=>fetchDataLake({
+        config:CONFIG,dataDir:corruptDir,symbols:["BTCUSDT"],intervals:["4h"],
+        fromMonth:"2024-02",toMonth:"2024-02",skipMetrics:true,
+        fetchImpl:async url=>{
+          if(!url.includes("/spot/"))return new Response("Not Found",{status:404});
+          return new Response(url.endsWith(".CHECKSUM")?feb.sum:feb.z,{status:200});
+        }
+      }),
+      err=>err.code==="INVALID_CHECKSUM"
+    );
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
+test("32. Full missing day of funding on perp 1d bar returns NULL and logs FUNDING_INCOMPLETE_DAY in quality report",t=>{
+  if(!hasDuckdb){
+    t.skip("duckdb binary not installed in this environment");
+    return;
+  }
+  const tmp=mkdtempSync(join(tmpdir(),"crypto-lake-missing-day-fund-"));
+  try{
+    const d1=Date.UTC(2024,0,1,0,0,0);
+    const d2=Date.UTC(2024,0,2,0,0,0);
+    const runCase=(name,fundingRows)=>{
+      const dir=join(tmp,name);
+      const rawDir=join(dir,"raw");
+      const dbPath=join(dir,"lake.duckdb");
+      const writeArchived=(relPath,csvName,csvText)=>{
+        const z=buildSingleEntryZip(csvName,csvText);
+        const hex=createHash("sha256").update(z).digest("hex");
+        const full=join(rawDir,relPath);
+        mkdirSync(dirname(full),{recursive:true});
+        writeFileSync(full,z);
+        writeFileSync(`${full}.CHECKSUM`,`${hex}  ${relPath.split("/").at(-1)}\n`);
+      };
+      writeArchived("data/futures/um/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2024-01.zip","BTCUSDT-1d-2024-01.csv",[
+        "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore",
+        `${d1},42000,43000,41500,42500,100,${d1+INTERVAL_MS["1d"]-1},4250000,1000,50,2125000,0`,
+        `${d2},42500,43500,42000,43000,100,${d2+INTERVAL_MS["1d"]-1},4300000,1000,50,2150000,0`
+      ].join("\n")+"\n");
+      writeArchived("data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-01.zip","BTCUSDT-fundingRate-2024-01.csv",
+        ["calc_time,funding_interval_hours,last_funding_rate",...fundingRows].join("\n")+"\n"
+      );
+      ingestDataLake({config:CONFIG,dataDir:dir,dbPath,splitsLock:SPLITS_LOCK});
+      const r2=runDuckdbSql(dbPath,`SELECT funding_settled_in_bar FROM aligned_1d_panel WHERE open_time_ms=${d2};`,{json:true})[0];
+      const report=generateQualityReport({dbPath});
+      return {settled2:r2.funding_settled_in_bar,anomalies:report.anomalies};
+    };
+
+    const full=runCase("full",[
+      `${d1},8,0.001`,`${d1+8*3600000},8,0.001`,`${d1+16*3600000},8,0.001`,
+      `${d2},8,0.001`,`${d2+8*3600000},8,0.001`,`${d2+16*3600000},8,0.001`
+    ]);
+    assert.ok(Math.abs(full.settled2-0.003)<1e-12);
+    assert.deepEqual(full.anomalies,[]);
+
+    const missDay2=runCase("missDay2",[
+      `${d1},8,0.001`,`${d1+8*3600000},8,0.001`,`${d1+16*3600000},8,0.001`
+    ]);
+    assert.equal(missDay2.settled2,null);
+    assert.ok(missDay2.anomalies.some(a=>a.code==="FUNDING_INCOMPLETE_DAY"&&Number(a.cnt)===1));
+  }finally{
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});

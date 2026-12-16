@@ -439,24 +439,55 @@ export async function fetchDataLake({
     }
 
     if(existsSync(journalPath)){
-      try{
-        const lines=readFileSync(journalPath,"utf8").split(/\r?\n/).filter(Boolean);
-        for(const line of lines){
+      const journalByPath=new Map();
+      const lines=readFileSync(journalPath,"utf8").split(/\r?\n/).filter(Boolean);
+      for(const line of lines){
+        try{
+          const item=JSON.parse(line);
+          if(item&&typeof item.rel_path==="string"&&item.status==="VERIFIED"&&typeof item.sha256==="string"){
+            journalByPath.set(item.rel_path,item);
+          }
+        }catch{
+          // Ignore partially written trailing journal line from hard crash
+        }
+      }
+      for(const item of journalByPath.values()){
+        const jZip=safeJoinRaw(rawDir,item.rel_path);
+        const jSum=`${jZip}.CHECKSUM`;
+        const jTmpZip=`${jZip}.tmp`;
+        const jTmpSum=`${jSum}.tmp`;
+        const filename=item.rel_path.split("/").at(-1);
+
+        let matchedOnDisk=false;
+        if(existsSync(jZip)&&existsSync(jSum)){
           try{
-            const item=JSON.parse(line);
-            if(item&&typeof item.rel_path==="string"&&item.status==="VERIFIED"){
-              const jZip=safeJoinRaw(rawDir,item.rel_path);
-              const jSum=`${jZip}.CHECKSUM`;
-              if(existsSync(jZip)&&existsSync(jSum)){
-                mergedByPath.set(item.rel_path,item);
-              }
-            }
+            const actual=verifyChecksum(readFileSync(jZip),readFileSync(jSum,"utf8"),filename);
+            if(actual===item.sha256)matchedOnDisk=true;
           }catch{
-            // Ignore partially written trailing journal line from hard crash
+            // Stale zip left behind by interrupted re-download; check WAL redo from .tmp below.
           }
         }
-      }catch{
-        // Ignore unreadable journal
+        if(!matchedOnDisk&&existsSync(jTmpZip)&&(existsSync(jTmpSum)||existsSync(jSum))){
+          const sumSource=existsSync(jTmpSum)?jTmpSum:jSum;
+          try{
+            const tmpSha=verifyChecksum(readFileSync(jTmpZip),readFileSync(sumSource,"utf8"),filename);
+            if(tmpSha===item.sha256){
+              if(existsSync(jTmpSum))renameSync(jTmpSum,jSum);
+              renameSync(jTmpZip,jZip);
+              matchedOnDisk=true;
+            }
+          }catch{
+            // Corrupted temp archive cannot complete redo commit.
+          }
+        }
+        if(matchedOnDisk){
+          mergedByPath.set(item.rel_path,item);
+        }else if(existsSync(jZip)&&existsSync(jSum)){
+          throw codedError(
+            "INVALID_CHECKSUM",
+            `Interrupted WAL recovery failed: on-disk archive ${item.rel_path} does not match checksum/journal SHA-256 ${item.sha256}`
+          );
+        }
       }
     }
 

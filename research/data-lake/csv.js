@@ -404,16 +404,15 @@ export function detectFundingSequenceAnomalies(rows,{symbol,sourceFile=""}={}){
   for(let i=1;i<deduped.length;i++){
     const prev=deduped[i-1];
     const curr=deduped[i];
-    // Allow exchange funding-interval transitions (e.g., 8h -> 4h or 4h -> 2h) without false-positive gaps.
-    const maxStepMs=Math.max(prev.funding_interval_hours,curr.funding_interval_hours)*HOUR_MS;
+    const stepMs=curr.funding_interval_hours*HOUR_MS;
     const diff=curr.settlement_slot_ms-prev.settlement_slot_ms;
-    if(maxStepMs>0&&diff>maxStepMs){
-      const missingSlots=Math.round(diff/maxStepMs)-1;
+    if(stepMs>0&&diff>stepMs){
+      const missingSlots=Math.round(diff/stepMs)-1;
       anomalies.push({
         dataset:"funding_rates",
         symbol:curr.symbol||symbol,
         interval:null,
-        event_time_ms:prev.settlement_slot_ms+maxStepMs,
+        event_time_ms:curr.settlement_slot_ms-stepMs,
         code:"FUNDING_GAP",
         detail:`Missing ${missingSlots} funding settlement(s) between ${prev.settlement_slot_ms} and ${curr.settlement_slot_ms} (interval=${curr.funding_interval_hours}h)`,
         source_file:curr.source_file||sourceFile

@@ -589,23 +589,41 @@ export function ingestDataLake({
   }
   const finalOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
 
-  // Flag any 1d bar whose in-bar funding settlement hours are incomplete as FUNDING_INCOMPLETE_DAY at bar close (never poisoning earlier 4h bars).
+  // Flag any 1d bar whose in-bar funding settlements are incomplete OR completely missing on a perp day for a symbol with funding data.
   const fundingBySymDay=new Map();
+  const symbolsWithFunding=new Set();
   for(const f of finalFunding){
+    symbolsWithFunding.add(f.symbol);
     const dayOpen=Math.floor(f.settlement_slot_ms/DAY_MS)*DAY_MS;
     const k=`${f.symbol}|${dayOpen}`;
     if(!fundingBySymDay.has(k))fundingBySymDay.set(k,{hours:0,sourceFile:f.source_file});
     fundingBySymDay.get(k).hours+=f.funding_interval_hours;
   }
+  const perpDays=new Set(
+    perpRows.filter(b=>b.interval==="1d").map(b=>`${b.symbol}|${b.open_time_ms}`)
+  );
   const seenDailyFundingDays=new Set();
-  for(const bar of [...spotRows,...perpRows]){
+  for(const bar of [...perpRows,...spotRows]){
     if(bar.interval!=="1d")continue;
     const k=`${bar.symbol}|${bar.open_time_ms}`;
     if(seenDailyFundingDays.has(k))continue;
     seenDailyFundingDays.add(k);
     const info=fundingBySymDay.get(k);
-    if(!info)continue;
     const expectedHours=(bar.close_time_ms-bar.open_time_ms+1)/3600000;
+    if(!info){
+      if(perpDays.has(k)&&symbolsWithFunding.has(bar.symbol)){
+        anomalies.push({
+          dataset:"funding_rates",
+          symbol:bar.symbol,
+          interval:"1d",
+          event_time_ms:bar.close_time_ms,
+          code:"FUNDING_INCOMPLETE_DAY",
+          detail:`Missing all daily funding settlements (0h covered < ${expectedHours}h expected)`,
+          source_file:bar.source_file
+        });
+      }
+      continue;
+    }
     if(info.hours<expectedHours){
       anomalies.push({
         dataset:"funding_rates",
