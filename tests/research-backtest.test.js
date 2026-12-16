@@ -10,6 +10,7 @@ import {runBacktest} from "../research/backtest/engine.js";
 import {evaluateTournamentGate} from "../research/backtest/gate.js";
 import {computeMetrics} from "../research/backtest/metrics.js";
 import {runGoldenParityCheck} from "../research/backtest/parity.js";
+import {buildContext} from "../research/backtest/contract.js";
 import {computeZScore} from "../research/backtest/strategies/indicators.js";
 import {ALL_STRATEGIES,CANDIDATE_STRATEGIES} from "../research/backtest/strategies/index.js";
 
@@ -61,7 +62,7 @@ function makeUniverse(startMs,endMs,symbols){
 
 function makeSyntheticSeries(barsCount=160){
   const valStart=SPLITS_LOCK.splits.VALIDATION.start_ms;
-  const warmupCount=80;
+  const warmupCount=130;
   const startMs=valStart-warmupCount*H4_MS;
   const symbols=["BTCUSDT","ETHUSDT","SOLUSDT"];
   const panel=[];
@@ -499,4 +500,68 @@ test("9. Zero t+1 existence peeking on held symbol & trailing null z-score safet
   const nullOiPanel=panel.map(b=>b.symbol==="ETHUSDT"?{...b,sum_open_interest_value:null,sum_open_interest:null,funding_rate:0.0001}:b);
   const oiRes=runBacktest({strategy:crowding,panelRows:nullOiPanel,universeRows:universe,splitsLock:SPLITS_LOCK,splitName:"VALIDATION"});
   assert.ok(oiRes.trades.length>0,"Should still trade trends when OI is null and funding is not extreme");
+});
+
+test("10. v2 strategies deadband hysteresis, slot concentration (minSlotWeight=0.38), and Risk-Off immediate exit",()=>{
+  const cta=CANDIDATE_STRATEGIES.find(s=>s.id==="vol_managed_regime_cta");
+  const trend4h=CANDIDATE_STRATEGIES.find(s=>s.id==="deadband_funding_trend_4h");
+  assert.ok(cta&&trend4h,"Both v2 strategies must be registered in CANDIDATE_STRATEGIES");
+
+  // Build 1d bullish series with moderate volatility so gross/2 < 0.38 triggers 1-slot concentration.
+  const D1_MS=24*3600000;
+  const baseMs=Date.UTC(2024,0,1,0,0,0);
+  const btcBars=[];
+  const ethBars=[];
+  const solBars=[];
+  for(let i=0;i<70;i++){
+    const openMs=baseMs+i*D1_MS;
+    const wave=i%2===0?1.022:0.985;
+    const btcPx=(40000+i*150)*wave;
+    const ethPx=(2000+i*25)*(i===69?1.08:wave);
+    const solPx=(100+i*1.2)*(i===69?1.07:wave);
+    btcBars.push(makeBar("BTCUSDT",openMs,btcPx,{btcClose:btcPx,interval:"1d",intervalMs:D1_MS}));
+    ethBars.push(makeBar("ETHUSDT",openMs,ethPx,{btcClose:btcPx,interval:"1d",intervalMs:D1_MS}));
+    solBars.push(makeBar("SOLUSDT",openMs,solPx,{btcClose:btcPx,interval:"1d",intervalMs:D1_MS}));
+  }
+  const closeMs=btcBars[btcBars.length-1].close_time_ms;
+
+  const ctxFresh=buildContext({
+    asOfCloseMs:closeMs,
+    interval:"1d",
+    universe:["BTCUSDT","ETHUSDT","SOLUSDT"],
+    historyBySymbol:{BTCUSDT:btcBars,ETHUSDT:ethBars,SOLUSDT:solBars},
+    btcHistory:btcBars,
+    currentWeights:{},
+    params:cta.defaultParams
+  });
+  const wFresh=cta.computeTargetWeights(ctxFresh);
+  const keys=Object.keys(wFresh);
+  assert.equal(keys.length,1,`Expected single-slot concentration when gross/2 < 0.38, got ${JSON.stringify(wFresh)}`);
+  assert.ok(wFresh[keys[0]]>=0.38,"Concentrated slot weight must be >= minSlotWeight (0.38)");
+
+  const heldSym=keys[0];
+  const curWWithinDeadband=wFresh[heldSym]-0.05;
+  const ctxDeadband=buildContext({
+    asOfCloseMs:closeMs,
+    interval:"1d",
+    universe:["BTCUSDT","ETHUSDT","SOLUSDT"],
+    historyBySymbol:{BTCUSDT:btcBars,ETHUSDT:ethBars,SOLUSDT:solBars},
+    btcHistory:btcBars,
+    currentWeights:{[heldSym]:curWWithinDeadband},
+    params:cta.defaultParams
+  });
+  const wHeld=cta.computeTargetWeights(ctxDeadband);
+  assert.equal(wHeld[heldSym],curWWithinDeadband,"Deadband must hold curW when |desiredW - curW| < deadband");
+
+  const crashBtc=btcBars.map((b,idx)=>idx===btcBars.length-1?{...b,spot_close:20000,spot_low:19500}:b);
+  const ctxRiskOff=buildContext({
+    asOfCloseMs:closeMs,
+    interval:"1d",
+    universe:["BTCUSDT","ETHUSDT","SOLUSDT"],
+    historyBySymbol:{BTCUSDT:crashBtc,ETHUSDT:ethBars,SOLUSDT:solBars},
+    btcHistory:crashBtc,
+    currentWeights:{[heldSym]:curWWithinDeadband},
+    params:cta.defaultParams
+  });
+  assert.deepEqual(cta.computeTargetWeights(ctxRiskOff),{},"Risk-Off must immediately exit to 100% USDT cash");
 });
