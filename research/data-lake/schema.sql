@@ -16,6 +16,15 @@ CREATE TABLE IF NOT EXISTS symbol_asset_epochs (
   PRIMARY KEY (symbol, effective_from_ms)
 );
 
+CREATE TABLE IF NOT EXISTS symbol_perp_map (
+  perp_symbol VARCHAR NOT NULL,
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms BIGINT NOT NULL,
+  spot_symbol VARCHAR NOT NULL,
+  price_divisor DOUBLE NOT NULL,
+  PRIMARY KEY (perp_symbol, effective_from_ms)
+);
+
 CREATE TABLE IF NOT EXISTS spot_klines (
   symbol VARCHAR NOT NULL,
   interval VARCHAR NOT NULL,
@@ -127,6 +136,68 @@ WITH meta AS (
     END AS effective_end_ms
   FROM lake_meta
 ),
+p_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, p.symbol) AS symbol,
+    p.open_time_ms,
+    p.close_time_ms,
+    p.open / COALESCE(pm.price_divisor, 1.0) AS open,
+    p.high / COALESCE(pm.price_divisor, 1.0) AS high,
+    p.low / COALESCE(pm.price_divisor, 1.0) AS low,
+    p.close / COALESCE(pm.price_divisor, 1.0) AS close,
+    p.volume * COALESCE(pm.price_divisor, 1.0) AS volume,
+    p.quote_volume
+  FROM perp_klines p
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = p.symbol
+   AND p.open_time_ms >= pm.effective_from_ms
+   AND p.open_time_ms < pm.effective_to_ms
+  WHERE p.interval = '4h'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, p.symbol), p.open_time_ms, p.close_time_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, p.symbol
+  ) = 1
+),
+f_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, f.symbol) AS symbol,
+    f.calc_time_ms,
+    f.settlement_slot_ms,
+    f.funding_interval_hours,
+    f.last_funding_rate
+  FROM funding_rates f
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = f.symbol
+   AND f.settlement_slot_ms >= pm.effective_from_ms
+   AND f.settlement_slot_ms < pm.effective_to_ms
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, f.symbol), f.settlement_slot_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, f.symbol
+  ) = 1
+),
+oi_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, oi.symbol) AS symbol,
+    oi.open_time_ms,
+    oi.close_time_ms,
+    oi.oi_last_create_time_ms,
+    oi.sum_open_interest * COALESCE(pm.price_divisor, 1.0) AS sum_open_interest,
+    oi.sum_open_interest_value,
+    oi.count_toptrader_long_short_ratio,
+    oi.sum_toptrader_long_short_ratio,
+    oi.count_long_short_ratio,
+    oi.sum_taker_long_short_vol_ratio
+  FROM oi_metrics oi
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = oi.symbol
+   AND oi.open_time_ms >= pm.effective_from_ms
+   AND oi.open_time_ms < pm.effective_to_ms
+  WHERE oi.interval = '4h'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, oi.symbol), oi.open_time_ms, oi.close_time_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, oi.symbol
+  ) = 1
+),
 bars AS (
   SELECT
     COALESCE(s.symbol, p.symbol) AS symbol,
@@ -147,7 +218,7 @@ bars AS (
     CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.volume ELSE NULL END AS perp_volume,
     CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.quote_volume ELSE NULL END AS perp_quote_volume
   FROM (SELECT * FROM spot_klines WHERE interval = '4h') s
-  FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '4h') p
+  FULL OUTER JOIN p_norm p
     ON s.symbol = p.symbol
    AND s.open_time_ms = p.open_time_ms
    AND s.close_time_ms = p.close_time_ms
@@ -217,7 +288,7 @@ LEFT JOIN LATERAL (
     f.settlement_slot_ms AS funding_settlement_slot_ms,
     f.funding_interval_hours,
     f.last_funding_rate AS funding_rate
-  FROM funding_rates f
+  FROM f_norm f
   WHERE f.symbol = b.symbol
     AND f.settlement_slot_ms <= b.close_time_ms
     AND f.calc_time_ms <= b.close_time_ms
@@ -234,7 +305,7 @@ LEFT JOIN LATERAL (
       f2.funding_interval_hours,
       f2.last_funding_rate,
       LAG(f2.settlement_slot_ms) OVER (ORDER BY f2.settlement_slot_ms) AS prev_slot_ms
-    FROM funding_rates f2
+    FROM f_norm f2
     WHERE f2.symbol = b.symbol
       AND f2.settlement_slot_ms >= b.open_time_ms
       AND f2.settlement_slot_ms <= b.close_time_ms
@@ -253,9 +324,8 @@ LEFT JOIN LATERAL (
     END AS funding_settled_in_bar
   FROM in_bar
 ) fund_bar ON TRUE
-LEFT JOIN oi_metrics oi
+LEFT JOIN oi_norm oi
   ON oi.symbol = b.symbol
- AND oi.interval = '4h'
  AND oi.open_time_ms = b.open_time_ms
  AND oi.close_time_ms = b.close_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms
@@ -285,6 +355,68 @@ WITH meta AS (
     END AS effective_end_ms
   FROM lake_meta
 ),
+p_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, p.symbol) AS symbol,
+    p.open_time_ms,
+    p.close_time_ms,
+    p.open / COALESCE(pm.price_divisor, 1.0) AS open,
+    p.high / COALESCE(pm.price_divisor, 1.0) AS high,
+    p.low / COALESCE(pm.price_divisor, 1.0) AS low,
+    p.close / COALESCE(pm.price_divisor, 1.0) AS close,
+    p.volume * COALESCE(pm.price_divisor, 1.0) AS volume,
+    p.quote_volume
+  FROM perp_klines p
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = p.symbol
+   AND p.open_time_ms >= pm.effective_from_ms
+   AND p.open_time_ms < pm.effective_to_ms
+  WHERE p.interval = '1d'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, p.symbol), p.open_time_ms, p.close_time_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, p.symbol
+  ) = 1
+),
+f_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, f.symbol) AS symbol,
+    f.calc_time_ms,
+    f.settlement_slot_ms,
+    f.funding_interval_hours,
+    f.last_funding_rate
+  FROM funding_rates f
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = f.symbol
+   AND f.settlement_slot_ms >= pm.effective_from_ms
+   AND f.settlement_slot_ms < pm.effective_to_ms
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, f.symbol), f.settlement_slot_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, f.symbol
+  ) = 1
+),
+oi_norm AS (
+  SELECT
+    COALESCE(pm.spot_symbol, oi.symbol) AS symbol,
+    oi.open_time_ms,
+    oi.close_time_ms,
+    oi.oi_last_create_time_ms,
+    oi.sum_open_interest * COALESCE(pm.price_divisor, 1.0) AS sum_open_interest,
+    oi.sum_open_interest_value,
+    oi.count_toptrader_long_short_ratio,
+    oi.sum_toptrader_long_short_ratio,
+    oi.count_long_short_ratio,
+    oi.sum_taker_long_short_vol_ratio
+  FROM oi_metrics oi
+  LEFT JOIN symbol_perp_map pm
+    ON pm.perp_symbol = oi.symbol
+   AND oi.open_time_ms >= pm.effective_from_ms
+   AND oi.open_time_ms < pm.effective_to_ms
+  WHERE oi.interval = '1d'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY COALESCE(pm.spot_symbol, oi.symbol), oi.open_time_ms, oi.close_time_ms
+    ORDER BY CASE WHEN pm.perp_symbol IS NOT NULL THEN 0 ELSE 1 END, oi.symbol
+  ) = 1
+),
 bars AS (
   SELECT
     COALESCE(s.symbol, p.symbol) AS symbol,
@@ -305,7 +437,7 @@ bars AS (
     CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.volume ELSE NULL END AS perp_volume,
     CASE WHEN p.close_time_ms IS NOT NULL AND p.close_time_ms <= COALESCE(s.close_time_ms, p.close_time_ms) THEN p.quote_volume ELSE NULL END AS perp_quote_volume
   FROM (SELECT * FROM spot_klines WHERE interval = '1d') s
-  FULL OUTER JOIN (SELECT * FROM perp_klines WHERE interval = '1d') p
+  FULL OUTER JOIN p_norm p
     ON s.symbol = p.symbol
    AND s.open_time_ms = p.open_time_ms
    AND s.close_time_ms = p.close_time_ms
@@ -376,7 +508,7 @@ LEFT JOIN LATERAL (
     f.settlement_slot_ms AS funding_settlement_slot_ms,
     f.funding_interval_hours,
     f.last_funding_rate AS funding_rate
-  FROM funding_rates f
+  FROM f_norm f
   WHERE f.symbol = b.symbol
     AND f.settlement_slot_ms <= b.close_time_ms
     AND f.calc_time_ms <= b.close_time_ms
@@ -393,7 +525,7 @@ LEFT JOIN LATERAL (
       f2.funding_interval_hours,
       f2.last_funding_rate,
       LAG(f2.settlement_slot_ms) OVER (ORDER BY f2.settlement_slot_ms) AS prev_slot_ms
-    FROM funding_rates f2
+    FROM f_norm f2
     WHERE f2.symbol = b.symbol
       AND f2.settlement_slot_ms >= b.open_time_ms
       AND f2.settlement_slot_ms <= b.close_time_ms
@@ -412,9 +544,8 @@ LEFT JOIN LATERAL (
     END AS funding_settled_in_bar
   FROM in_bar
 ) fund_bar ON TRUE
-LEFT JOIN oi_metrics oi
+LEFT JOIN oi_norm oi
   ON oi.symbol = b.symbol
- AND oi.interval = '1d'
  AND oi.open_time_ms = b.open_time_ms
  AND oi.close_time_ms = b.close_time_ms
  AND oi.oi_last_create_time_ms > b.open_time_ms

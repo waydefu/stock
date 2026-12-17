@@ -320,6 +320,23 @@ async function fetchOneArtifact(spec,{rawDir,journalPath=null,fetchImpl,timeoutM
   };
 }
 
+export function resolvePerpSymbolsForRange(symbol,periodStartMs,periodEndMs,config){
+  const aliases=(config?.perp_symbol_aliases||[]).filter(a=>a.spot_symbol===symbol);
+  if(aliases.length===0)return [symbol];
+  const out=new Set();
+  for(const alias of aliases){
+    const fromMs=alias.effective_from_iso?Date.parse(alias.effective_from_iso):0;
+    const toMs=alias.effective_to_iso?Date.parse(alias.effective_to_iso):Number.MAX_SAFE_INTEGER;
+    if(periodEndMs>fromMs&&periodStartMs<toMs){
+      out.add(validateSymbol(alias.perp_symbol));
+    }
+    if(alias.keep_native_perp&&(periodStartMs<fromMs||periodEndMs>toMs)){
+      out.add(symbol);
+    }
+  }
+  return out.size>0?[...out]:[symbol];
+}
+
 export async function fetchDataLake({
   config,
   dataDir,
@@ -344,12 +361,18 @@ export async function fetchDataLake({
   mkdirSync(rawDir,{recursive:true});
 
   const specs=[];
+  const seenRelPaths=new Set();
+  const pushSpec=spec=>{
+    if(seenRelPaths.has(spec.relPath))return;
+    seenRelPaths.add(spec.relPath);
+    specs.push(spec);
+  };
   const warmupStart=config.date_window?.warmup_start_month??null;
   if(warmupStart&&fromMonth===config.date_window?.start_month&&warmupStart<fromMonth&&validIntervals.includes("1d")){
     const allWarmup=enumerateMonths(warmupStart,fromMonth).filter(m=>m<fromMonth);
     for(const symbol of validSymbols){
       for(const month of allWarmup){
-        specs.push(buildVisionArtifactSpec({
+        pushSpec(buildVisionArtifactSpec({
           dataset:"spot_klines",
           symbol,
           interval:"1d",
@@ -360,10 +383,15 @@ export async function fetchDataLake({
       }
     }
   }
+  const monthBounds=month=>{
+    const [y,m]=month.split("-").map(Number);
+    return [Date.UTC(y,m-1,1),Date.UTC(y,m,1)];
+  };
   for(const symbol of validSymbols){
     for(const interval of validIntervals){
       for(const month of months){
-        specs.push(buildVisionArtifactSpec({
+        const [mStart,mEnd]=monthBounds(month);
+        pushSpec(buildVisionArtifactSpec({
           dataset:"spot_klines",
           symbol,
           interval,
@@ -371,24 +399,29 @@ export async function fetchDataLake({
           baseOrigin,
           allowedOrigins:config.allowed_origins
         }));
-        specs.push(buildVisionArtifactSpec({
-          dataset:"perp_klines",
-          symbol,
-          interval,
+        for(const perpSym of resolvePerpSymbolsForRange(symbol,mStart,mEnd,config)){
+          pushSpec(buildVisionArtifactSpec({
+            dataset:"perp_klines",
+            symbol:perpSym,
+            interval,
+            period:month,
+            baseOrigin,
+            allowedOrigins:config.allowed_origins
+          }));
+        }
+      }
+    }
+    for(const month of months){
+      const [mStart,mEnd]=monthBounds(month);
+      for(const perpSym of resolvePerpSymbolsForRange(symbol,mStart,mEnd,config)){
+        pushSpec(buildVisionArtifactSpec({
+          dataset:"funding_rates",
+          symbol:perpSym,
           period:month,
           baseOrigin,
           allowedOrigins:config.allowed_origins
         }));
       }
-    }
-    for(const month of months){
-      specs.push(buildVisionArtifactSpec({
-        dataset:"funding_rates",
-        symbol,
-        period:month,
-        baseOrigin,
-        allowedOrigins:config.allowed_origins
-      }));
     }
   }
 
@@ -403,13 +436,17 @@ export async function fetchDataLake({
     }
     for(const symbol of mSymbols){
       for(const day of days){
-        specs.push(buildVisionArtifactSpec({
-          dataset:"oi_metrics",
-          symbol,
-          period:day,
-          baseOrigin,
-          allowedOrigins:config.allowed_origins
-        }));
+        const dStart=parseCalendarDay(day);
+        const dEnd=dStart+86400000;
+        for(const perpSym of resolvePerpSymbolsForRange(symbol,dStart,dEnd,config)){
+          pushSpec(buildVisionArtifactSpec({
+            dataset:"oi_metrics",
+            symbol:perpSym,
+            period:day,
+            baseOrigin,
+            allowedOrigins:config.allowed_origins
+          }));
+        }
       }
     }
   }
@@ -563,6 +600,12 @@ export async function fetchDataLake({
     return {manifestPath,manifestSha256,manifest,runStats};
   };
 
+  // Persist any WAL-recovered archives immediately before launching new network requests so an abort/503 never strands recovered zips outside manifest.json.
+  if(startupRecovered.size>0){
+    flushManifest([],{clearJournal:true});
+    startupRecovered.clear();
+  }
+
   const completedEntries=[];
   let entries;
   try{
@@ -573,7 +616,8 @@ export async function fetchDataLake({
       res=>{completedEntries.push(res);}
     );
   }catch(err){
-    if(completedEntries.some(e=>e.status==="VERIFIED")){
+    const remainingRecovered=recoverWalJournal();
+    if(completedEntries.some(e=>e.status==="VERIFIED")||remainingRecovered.size>0){
       flushManifest(completedEntries,{clearJournal:true});
     }
     throw err;

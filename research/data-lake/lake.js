@@ -589,11 +589,9 @@ export function ingestDataLake({
   }
   const finalOiRaw=[...dedupOi.values()].sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.create_time_ms-b.create_time_ms);
 
-  // Flag any 1d bar whose in-bar funding settlements are incomplete OR completely missing on a perp day for a symbol with funding data.
+  // Flag any 1d bar (or full 24h of 4h-only perp bars) whose in-bar funding settlements are incomplete OR completely missing on a perp day, even when a perp symbol has zero funding archives ingested.
   const fundingBySymDay=new Map();
-  const symbolsWithFunding=new Set();
   for(const f of finalFunding){
-    symbolsWithFunding.add(f.symbol);
     const dayOpen=Math.floor(f.settlement_slot_ms/DAY_MS)*DAY_MS;
     const k=`${f.symbol}|${dayOpen}`;
     if(!fundingBySymDay.has(k))fundingBySymDay.set(k,{hours:0,sourceFile:f.source_file});
@@ -603,6 +601,7 @@ export function ingestDataLake({
     perpRows.filter(b=>b.interval==="1d").map(b=>`${b.symbol}|${b.open_time_ms}`)
   );
   const seenDailyFundingDays=new Set();
+  const flaggedIncompleteDays=new Set();
   for(const bar of [...perpRows,...spotRows]){
     if(bar.interval!=="1d")continue;
     const k=`${bar.symbol}|${bar.open_time_ms}`;
@@ -611,7 +610,8 @@ export function ingestDataLake({
     const info=fundingBySymDay.get(k);
     const expectedHours=(bar.close_time_ms-bar.open_time_ms+1)/3600000;
     if(!info){
-      if(perpDays.has(k)&&symbolsWithFunding.has(bar.symbol)){
+      if(perpDays.has(k)){
+        flaggedIncompleteDays.add(k);
         anomalies.push({
           dataset:"funding_rates",
           symbol:bar.symbol,
@@ -625,6 +625,7 @@ export function ingestDataLake({
       continue;
     }
     if(info.hours<expectedHours){
+      flaggedIncompleteDays.add(k);
       anomalies.push({
         dataset:"funding_rates",
         symbol:bar.symbol,
@@ -633,6 +634,43 @@ export function ingestDataLake({
         code:"FUNDING_INCOMPLETE_DAY",
         detail:`Incomplete daily funding settlements (${info.hours}h covered < ${expectedHours}h expected)`,
         source_file:info.sourceFile||bar.source_file
+      });
+    }
+  }
+  const perp4hDays=new Map();
+  for(const bar of perpRows){
+    if(bar.interval!=="4h")continue;
+    const dayOpen=Math.floor(bar.open_time_ms/DAY_MS)*DAY_MS;
+    const k=`${bar.symbol}|${dayOpen}`;
+    if(perpDays.has(k)||flaggedIncompleteDays.has(k))continue;
+    const coveredHours=(bar.close_time_ms-bar.open_time_ms+1)/3600000;
+    const cur=perp4hDays.get(k)||{symbol:bar.symbol,hours:0,maxClose:bar.close_time_ms,sourceFile:bar.source_file};
+    cur.hours+=coveredHours;
+    if(bar.close_time_ms>cur.maxClose)cur.maxClose=bar.close_time_ms;
+    perp4hDays.set(k,cur);
+  }
+  for(const [k,dayInfo] of perp4hDays.entries()){
+    if(dayInfo.hours<24)continue;
+    const info=fundingBySymDay.get(k);
+    if(!info){
+      anomalies.push({
+        dataset:"funding_rates",
+        symbol:dayInfo.symbol,
+        interval:"4h",
+        event_time_ms:dayInfo.maxClose,
+        code:"FUNDING_INCOMPLETE_DAY",
+        detail:"Missing all daily funding settlements on 4h-only perp day (0h covered < 24h expected)",
+        source_file:dayInfo.sourceFile
+      });
+    }else if(info.hours<24){
+      anomalies.push({
+        dataset:"funding_rates",
+        symbol:dayInfo.symbol,
+        interval:"4h",
+        event_time_ms:dayInfo.maxClose,
+        code:"FUNDING_INCOMPLETE_DAY",
+        detail:`Incomplete daily funding settlements on 4h-only perp day (${info.hours}h covered < 24h expected)`,
+        source_file:info.sourceFile||dayInfo.sourceFile
       });
     }
   }
@@ -669,6 +707,27 @@ export function ingestDataLake({
   }
   assetEpochRows.sort((a,b)=>a.symbol.localeCompare(b.symbol)||a.effective_from_ms-b.effective_from_ms);
 
+  const perpMapRows=[];
+  for(const entry of config.perp_symbol_aliases||[]){
+    const divisor=Number(entry.price_divisor);
+    if(!entry.spot_symbol||!entry.perp_symbol||!Number.isFinite(divisor)||!(divisor>0)){
+      throw codedError("INVALID_CONFIG",`Invalid perp_symbol_aliases entry: ${JSON.stringify(entry)}`);
+    }
+    const fromMs=entry.effective_from_iso?Date.parse(entry.effective_from_iso):0;
+    const toMs=entry.effective_to_iso?Date.parse(entry.effective_to_iso):Number.MAX_SAFE_INTEGER;
+    if(!Number.isFinite(fromMs)||!Number.isFinite(toMs)||fromMs>=toMs){
+      throw codedError("INVALID_CONFIG",`Invalid perp_symbol_aliases effective bounds for ${entry.perp_symbol}`);
+    }
+    perpMapRows.push({
+      perp_symbol:entry.perp_symbol,
+      effective_from_ms:fromMs,
+      effective_to_ms:toMs,
+      spot_symbol:entry.spot_symbol,
+      price_divisor:divisor
+    });
+  }
+  perpMapRows.sort((a,b)=>a.perp_symbol.localeCompare(b.perp_symbol)||a.effective_from_ms-b.effective_from_ms);
+
   const allMonths=enumerateMonths(config.date_window.start_month,config.date_window.end_month);
   const allowedMonths=allMonths.filter(m=>{
     const [y,mo]=m.split("-").map(Number);
@@ -692,6 +751,7 @@ export function ingestDataLake({
     const oiCsv=join(tmpDir,"oi_metrics_raw.csv");
     const universeCsv=join(tmpDir,"universe_membership.csv");
     const epochCsv=join(tmpDir,"symbol_asset_epochs.csv");
+    const perpMapCsv=join(tmpDir,"symbol_perp_map.csv");
     const anomalyCsv=join(tmpDir,"ingest_anomalies.csv");
 
     const klineHeaders=[
@@ -748,6 +808,13 @@ export function ingestDataLake({
     );
 
     writeCsvTable(
+      perpMapCsv,
+      ["perp_symbol","effective_from_ms","effective_to_ms","spot_symbol","price_divisor"],
+      perpMapRows,
+      [r=>r.perp_symbol,r=>r.effective_from_ms,r=>r.effective_to_ms,r=>r.spot_symbol,r=>r.price_divisor]
+    );
+
+    writeCsvTable(
       anomalyCsv,
       ["dataset","symbol","interval","event_time_ms","code","detail","source_file"],
       visibleAnomalies,
@@ -761,6 +828,7 @@ DELETE FROM lake_meta;
 INSERT INTO lake_meta (id, train_start_ms, validation_start_ms, holdout_start_ms, holdout_end_ms, holdout_unlocked, manifest_sha256)
 VALUES (1, ${trainStartMs}, ${validationStartMs}, ${holdoutStartMs}, ${holdoutEndMs}, ${holdoutUnlocked?"TRUE":"FALSE"}, ${sqlStr(manifestSha256)});
 DELETE FROM symbol_asset_epochs;
+DELETE FROM symbol_perp_map;
 DELETE FROM spot_klines;
 DELETE FROM perp_klines;
 DELETE FROM funding_rates;
@@ -770,6 +838,7 @@ DELETE FROM universe_membership;
 DELETE FROM ingest_anomalies;
 
 COPY symbol_asset_epochs FROM ${sqlStr(epochCsv)} (HEADER, DELIMITER ',', NULL '');
+COPY symbol_perp_map FROM ${sqlStr(perpMapCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY spot_klines FROM ${sqlStr(spotCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY perp_klines FROM ${sqlStr(perpCsv)} (HEADER, DELIMITER ',', NULL '');
 COPY funding_rates FROM ${sqlStr(fundingCsv)} (HEADER, DELIMITER ',', NULL '');
@@ -780,16 +849,22 @@ COPY ingest_anomalies FROM ${sqlStr(anomalyCsv)} (HEADER, DELIMITER ',', NULL ''
 INSERT INTO oi_metrics
 WITH all_bars AS (
   SELECT
-    COALESCE(s.symbol, p.symbol) AS symbol,
-    COALESCE(s.interval, p.interval) AS interval,
-    COALESCE(s.open_time_ms, p.open_time_ms) AS open_time_ms,
-    COALESCE(s.close_time_ms, p.close_time_ms) AS close_time_ms
+    COALESCE(pm.perp_symbol, s.symbol) AS symbol,
+    s.interval,
+    s.open_time_ms,
+    s.close_time_ms
   FROM spot_klines s
-  FULL OUTER JOIN perp_klines p
-    ON s.symbol = p.symbol
-   AND s.interval = p.interval
-   AND s.open_time_ms = p.open_time_ms
-   AND s.close_time_ms = p.close_time_ms
+  LEFT JOIN symbol_perp_map pm
+    ON pm.spot_symbol = s.symbol
+   AND s.open_time_ms >= pm.effective_from_ms
+   AND s.open_time_ms < pm.effective_to_ms
+  UNION
+  SELECT
+    p.symbol,
+    p.interval,
+    p.open_time_ms,
+    p.close_time_ms
+  FROM perp_klines p
 )
 SELECT
   b.symbol,
