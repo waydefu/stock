@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "window": {
+    "start_month": "2022-01",
+    "end_month": "2026-11",
+    "total_months": 59
+  },
+  "splits": {
+    "TRAIN": {
+      "start_iso": "2022-01-01T00:00:00.000Z",
+      "end_iso": "2024-01-01T00:00:00.000Z",
+      "start_ms": 1640995200000,
+      "end_ms": 1704067200000,
+      "months": 24,
+      "description": "full 2022 crash + 2023 grind"
+    },
+    "VALIDATION": {
+      "start_iso": "2024-01-01T00:00:00.000Z",
+      "end_iso": "2025-01-01T00:00:00.000Z",
+      "start_ms": 1704067200000,
+      "end_ms": 1735689600000,
+      "months": 12,
+      "description": "ETF bull + mid-year chop"
+    },
+    "LOCKED_HOLDOUT": {
+      "start_iso": "2025-01-01T00:00:00.000Z",
+      "end_iso": "2026-12-01T00:00:00.000Z",
+      "start_ms": 1735689600000,
+      "end_ms": 1796083200000,
+      "months": 23,
+      "description": "locked blind holdout"
+    }
+  },
+  "holdout_unlocked": false,
+  "manifest_sha256": null
+}
